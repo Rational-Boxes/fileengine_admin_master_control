@@ -1,6 +1,6 @@
 # Plan: per-tenant usage accounting API
 
-**Status:** revised after review, 2026-11-28 (sixth revision: sharing is not activity; several allowlist entries; tokens per model). Nothing is implemented.
+**Status:** revised after review, 2026-11-28 (ninth revision: localhost always allowed; the IP allowlist is optional). Nothing is implemented.
 **Repo:** `admin_master_control` (the management console), branch `feat/usage-accounting-api` off `main`.
 **Related:** `PROPOSAL_platform_observability.md` §2 and §7. This plan is the first, narrow piece of the metering that proposal describes.
 
@@ -27,7 +27,7 @@ Every window is a **parameter of the call** (`from`, `to`, `tz`).
 | D1 | Active users are measured as the **daily peak**. There is no concurrent-session measure and no idle-time parameter. |
 | D2 | Storage is reported in **three classes**: **active** (every retained version of each live file, earlier versions included), **deleted** (files in the bin, including everything under a deleted folder) and **renditions**. All three are reported because they are important metrics whatever the billing model. Billing is expected to use active storage and cover the other two with a margin, but that is the billing system's choice. (Revised twice on 2026-11-28: back versions were first left out, then deleted and renditions were added to the report.) |
 | D3 | The core's database tables are the source of truth, and are read directly through a read-only connection. The rows that are still active cover the windows billing is run for. |
-| D4 | An **IP allowlist is required** as well as the bearer secret. |
+| D4 | An **IP allowlist** restricts which remote addresses may call the API, on top of the bearer secret. It is **optional** (revised with D13): it is needed only for a caller on another machine, and without it the API answers local callers alone. |
 | D5 | **Administration tasks do not count as activity.** Someone who only manages users and roles is not an active user. |
 | D6 | **AI usage is reported as token counts**, so AI service costs can be passed on. The API reports tokens, not money; the billing system applies each provider's per-model rates. (Added 2026-11-28.) |
 | D7 | **Platform re-indexes are excluded from tenant AI usage.** AI spending the platform causes for its own reasons, such as re-indexing after an embedding model change or the reconcile sweep, is never reported against a tenant. |
@@ -35,6 +35,8 @@ Every window is a **parameter of the call** (`from`, `to`, `tz`).
 | D9 | **Sharing is not activity.** Creating, changing or revoking a share (an ACL grant or a share link) does not make anyone active, and neither does someone else using a share. A removed user's open share links therefore never keep them counted as active. |
 | D10 | **The IP allowlist takes several entries**, each a single address or a range, IPv4 or IPv6. |
 | D11 | **AI tokens are tracked per model**, because each model is priced differently. Every call records the exact model it used, and every report is broken down by model first. |
+| D12 | **Cancelled calls are their own metric.** A model call stopped before it finished (a chat the user stops or leaves, a cancelled research or extraction run) is reported apart from completed calls, per model and per feature. It is tracked even if it is not billed: the provider may still charge for it, and a high cancellation rate says something about the product. |
+| D13 | **Localhost is always an allowed source.** A billing integration (Stripe or similar) will often run on the same host as the platform, and needs no allowlist entry to call the API. The bearer secret is still required. See §3.3 for how *local* is decided. |
 
 **Out of scope:** invoices and pricing (including AI prices); egress and conversion time; a console UI for usage. Any of these could come later on top of the same module.
 
@@ -98,25 +100,28 @@ Every window is a **parameter of the call** (`from`, `to`, `tz`).
 | Variable | Meaning |
 |---|---|
 | `AMC_ACCOUNTING_TOKENS` | Comma-separated bearer secrets. Two values allow rotation: add the new one, move the billing system over, remove the old one. |
-| `AMC_ACCOUNTING_ALLOWED_CIDRS` | **Required.** Any number of comma-separated entries (D10), each a single address (`203.0.113.10`, read as `/32`, or `/128` for IPv6) or a range (`198.51.100.0/24`, `2001:db8::/48`). For example, the billing system's egress addresses plus an operator's network. An invalid entry makes `/readyz` red and the API refuses every call, rather than silently dropping that entry. |
+| `AMC_ACCOUNTING_ALLOWED_CIDRS` | **Optional.** Empty means local callers only (§3.3); `/readyz` reports that as a fact, not as a fault. Any number of comma-separated entries (D10), each a single address (`203.0.113.10`, read as `/32`, or `/128` for IPv6) or a range (`198.51.100.0/24`, `2001:db8::/48`). For example, the billing system's egress addresses plus an operator's network. An invalid entry makes `/readyz` red and the API refuses every remote call, rather than silently dropping that entry. |
 | `AMC_ACCOUNTING_TRUSTED_PROXIES` | The address of the nginx in front of the console. The client address is taken from `X-Forwarded-For` **only** when the connection comes from one of these. Otherwise the socket peer is used, so a client cannot spoof the header to get past the allowlist. |
 | `AMC_ACCOUNTING_MAX_WINDOW_DAYS` | The longest window one call may ask for. Default 93. |
 | `AMC_ACCOUNTING_SETTLE_MINUTES` | How long after `to` a window is reported as final (§4.4). Default 15. |
 | `AMC_ACCOUNTING_SNAPSHOT_INTERVAL_S` | How often storage is measured. Default 3600. |
 
-**The API is on only when both the tokens and the allowlist are set.**
-- If either is empty, the routes are not mounted (they return 404), and `/readyz` says which setting is missing.
+**The tokens switch the API on; the allowlist only governs remote callers (D13).**
+- With no tokens, nothing is mounted anywhere (404), and `/readyz` says so.
+- With tokens and an empty allowlist, the API answers **local callers only** (§3.3). Remote calls through nginx get `404`, as if the API did not exist.
+- With tokens and an allowlist, local callers and the listed remote addresses are both admitted.
 - There is no "allow any address" value. Opening the API to everyone would take a deliberate `0.0.0.0/0`, and `/readyz` reports it if set.
 
 **Ansible:**
-- New variables `amc_accounting_tokens` (vault), `amc_accounting_allowed_cidrs` and `amc_accounting_trusted_proxies`, all defaulting to empty, so a deploy alone does not open the API.
+- New variables `amc_accounting_tokens` (vault), `amc_accounting_allowed_cidrs` and `amc_accounting_trusted_proxies`, all defaulting to empty, so a deploy alone does not open the API, not even locally.
+- `amc_accounting_local_publish`, default `127.0.0.1:8106:8106`: the local listener (§3.3), published on the host's loopback only, beside the existing `127.0.0.1:8105:8103`.
 - They are added to the existing `no_log` environment block in `roles/admin_master_control/tasks/main.yml`.
 - nginx on `management.<base>` already forwards to the console. It must **set** `X-Forwarded-For` to `$remote_addr`, not append to a client-supplied header. This needs checking in the vhost template.
 
 ### 3.2 Rules
 
 - **Separate from administrator logins, in both directions.** The accounting secret is accepted only on `/v1/accounting/*`, and an administrator JWT is refused there. A leaked billing secret cannot reach the console, and an administrator session is not a billing credential.
-- **Order of checks:** the allowlist first, then the token. A caller from outside the allowlist gets `403` without the token being looked at, so the API can't be used to test guesses from an arbitrary address.
+- **Order of checks:** where the call came from first (local listener, or an allowlisted remote address), then the token. A caller from outside the allowlist gets `403` without the token being looked at, so the API can't be used to test guesses from an arbitrary address.
 - **Strength:** each secret must be at least 32 bytes, or `/readyz` is red and every call is refused. Generate one with `openssl rand -base64 48`.
 - **Constant-time comparison:**
   - Compare SHA-256 digests with `hmac.compare_digest`, checking every configured value without stopping at the first match.
@@ -126,6 +131,22 @@ Every window is a **parameter of the call** (`from`, `to`, `tz`).
 - **Logging, metrics and rate limit:**
   - Each call increments `amc_accounting_requests_total{route,outcome}` and logs one line: fingerprint, client address, tenant, window, duration.
   - Calls are rate-limited per fingerprint, by default 60 per minute, because each one is an aggregate scan of the core's database.
+
+### 3.3 What counts as localhost
+
+"Allow localhost" cannot be decided by looking at the connection's source address. The console runs in a container whose port is published on the host's loopback (`127.0.0.1:8105`), and the host's nginx proxies `management.<base>` to that same port. So **every request from the internet also arrives from a local address.** A rule that trusted local source addresses would let anyone on the internet past the allowlist.
+
+So *local* is decided by **which listener the call arrives on**, not by its address:
+
+| Listener | Reached by | Source check |
+|---|---|---|
+| **Public**, the existing `:8103`, published `127.0.0.1:8105` | nginx, i.e. the internet | The client address from `X-Forwarded-For`, set by nginx and trusted only from `AMC_ACCOUNTING_TRUSTED_PROXIES`, must be in the allowlist. A request from the proxy **without** `X-Forwarded-For` is refused, so a misconfigured nginx fails closed instead of making the internet look local. |
+| **Local** (new), `:8106` in the container, published `127.0.0.1:8106` | Processes on the host, and containers on the platform's own podman network | Always admitted (D13). Serves **only** `/v1/accounting/*`: no administrator routes, no SPA. **nginx never proxies to it**, and a check in the Ansible role fails the deploy if any vhost template names that port. |
+
+- The bearer secret is required on both listeners. Localhost is trusted to *reach* the API, not to skip authentication.
+- **Containers on the platform network can reach the local listener too**, as `fileengine-admin-master-control:8106`. That is deliberate, because a billing integration may well run as a container beside the platform. It matches the platform's existing trust boundary: the core's gRPC port is open to that network in the same way.
+- A **host-local integration** calls `http://127.0.0.1:8106/v1/accounting/...`. One in a container on the platform network uses the container name. Neither needs an allowlist entry.
+- The single-host `docker_unified` stack gets the same second port. Its compose file publishes it on loopback only, and its nginx does not proxy it.
 
 ---
 
@@ -204,9 +225,14 @@ Everything is under `/v1/accounting`.
     "by_model": [
       {"provider": "deepinfra", "model": "deepseek-ai/DeepSeek-V4-Flash", "hosting": "external",
        "calls": 1840, "input_tokens": 21400000, "cached_input_tokens": 3100000,
-       "output_tokens": 1930000, "unmetered_calls": 2,
-       "by_feature": {"chat": {"calls": 1210, "input_tokens": 15800000, "output_tokens": 1450000},
-                      "extract": {"calls": 610, "input_tokens": 5500000, "output_tokens": 470000},
+       "output_tokens": 1930000, "unmetered_calls": 0,
+       "cancelled": {"calls": 46, "input_tokens": 520000, "cached_input_tokens": 0,
+                     "output_tokens": 31000, "unmetered_calls": 2,
+                     "unmetered_input_chars": 8200, "unmetered_output_chars": 1900},
+       "by_feature": {"chat": {"calls": 1210, "input_tokens": 15800000, "output_tokens": 1450000,
+                               "cancelled_calls": 44},
+                      "extract": {"calls": 610, "input_tokens": 5500000, "output_tokens": 470000,
+                                  "cancelled_calls": 2},
                       "prompt_builder": {"calls": 20, "input_tokens": 100000, "output_tokens": 10000}}},
       {"provider": "deepinfra", "model": "BAAI/bge-base-en-v1.5", "hosting": "external",
        "calls": 9620, "input_tokens": 48700000, "output_tokens": 0, "unmetered_calls": 0,
@@ -375,10 +401,15 @@ Every model call in csai already goes through one of a few provider classes (`pr
    - `origin` is `tenant` (a person or a tenant's API key or folder action caused it) or `platform` (the platform did it for its own reasons: a re-index after an embedding model change, the reconcile sweep re-indexing files it found missing). Per D7, `platform` rows never appear in a tenant's figures. They are still recorded, so the all-tenants total can be checked against the provider's invoice (below).
    - The person or key is **not** stored in the usage record: tenant, feature and request id are enough for billing, and the request id leads to the audit event if a number is disputed.
 5. **A call with no attribution is still recorded**, under tenant `""` and feature `unattributed`, and counted in a metric. A missing context is a bug to fix, and dropping its tokens would hide the bug and lose real spending.
-6. **A call that reports no usage is recorded as `unmetered`.** This happens when a stream is closed early, before the closing usage chunk arrives, or with a provider that does not report usage. The record keeps the input and output **character** counts. The API returns these as `unmetered_calls`, **never converted to an estimated token count**, following §4.4's rule against presenting an estimate as a measurement. The billing system can decide how to treat them.
-   - To keep these rare, the early-close path in `providers/chat.py` (`_closing`) should read the final usage before closing where the provider allows it. Whether DeepInfra sends usage for a cancelled stream needs measuring.
-7. **Failed calls count.** If the provider returned usage, it charged for it, so the record is written whatever happened to the request afterwards, with an `outcome` field.
-8. **Cache hits are not calls.** A headless extraction answered from csai's cache costs nothing, so it writes no usage record. The existing cache-hit counter stays as it is.
+6. **A cancelled call is recorded with `outcome = cancelled` (D12).** Cancelled means the call was stopped before the model finished: the user stops a chat answer or closes the page, a client disconnects from the chat WebSocket or a research stream, or a headless run is cancelled. Two things are recorded for it:
+   - **The tokens, if the provider reported them.** DeepInfra and other OpenAI-compatible providers send usage in a final chunk, which a cancelled stream may never reach. The early-close path in `providers/chat.py` (`_closing`) tries to read it before closing.
+   - **Otherwise the characters sent and received**, as an unmetered call (item 7).
+
+   Cancelled calls are **never** added into the completed totals. The API reports them in a separate `cancelled` block per model, and as `cancelled_calls` per feature, so whether to bill them is the billing system's decision and the metric is visible either way.
+7. **A call that reports no usage is recorded as `unmetered`.** This happens most often to a cancelled stream, and also with a provider that does not report usage. The record keeps the input and output **character** counts. The API returns these as `unmetered_calls`, **never converted to an estimated token count**, following §4.4's rule against presenting an estimate as a measurement. The billing system can decide how to treat them.
+   - How often a cancelled DeepInfra stream still reports usage is measured during implementation.
+8. **Failed calls count.** If the provider returned usage, it charged for it, so the record is written whatever happened to the request afterwards, with an `outcome` field.
+9. **Cache hits are not calls.** A headless extraction answered from csai's cache costs nothing, so it writes no usage record. The existing cache-hit counter stays as it is.
 
 #### The record
 
@@ -427,17 +458,17 @@ SELECT provider, model, hosting, feature, origin,
        sum(output_chars) FILTER (WHERE NOT metered) AS unmetered_output_chars
   FROM public.llm_usage
  WHERE tenant_id = :tenant AND ts >= :from AND ts < :to
- GROUP BY 1, 2, 3, 4, 5;
+ GROUP BY 1, 2, 3, 4, 5, (outcome = 'cancelled');
 ```
 
-- Results from both services are merged and grouped by provider and model, with a per-feature breakdown. The query adds `AND origin = 'tenant'`, so platform re-indexes are excluded (D7).
+- Results from both services are merged and grouped by provider and model, with a per-feature breakdown. Rows where `outcome = 'cancelled'` go into each model's `cancelled` block and the features' `cancelled_calls`; all other rows go into the main totals. The query adds `AND origin = 'tenant'`, so platform re-indexes are excluded (D7).
 - With `series=true`, the same query is also grouped by `date_trunc('day', ts AT TIME ZONE :tz)`.
 - **`coverage.first_record`** is the earliest record for the tenant. Token counting starts when this ships, so a window that begins before it gets `final: true` with `first_record` later than `from`, meaning *nothing was recorded before this date*, not *no tokens were used*.
 - **Unattributed and platform usage** appear only in the all-tenants call (`GET /v1/accounting/usage`), as two entries beside the tenants (`unattributed`, `platform`), clearly not tenants. That is so the total spend can be checked against the provider's invoice. Neither is ever added to a tenant.
 
 #### Checking against the provider's invoice
 
-The sum of `hosting = external` tokens across all tenants, plus the unattributed and platform-initiated rows, should match DeepInfra's monthly usage report to within the unmetered calls. That comparison is the conservation check for this measure (proposal §3): a growing difference means a call path that does not record. The comparison is made **per model**, as DeepInfra's report is, so a gap points at the call path for a specific model. If DeepInfra's response includes a cost figure (some OpenAI-compatible providers send an `estimated_cost` field in `usage`), it can be recorded alongside the tokens, as a check only; billing still prices tokens per model (D11).
+The sum of `hosting = external` tokens across all tenants, plus the unattributed and platform-initiated rows, including cancelled calls, should match DeepInfra's monthly usage report to within the unmetered calls. That comparison is the conservation check for this measure (proposal §3): a growing difference means a call path that does not record. The comparison is made **per model**, as DeepInfra's report is, so a gap points at the call path for a specific model. If DeepInfra's response includes a cost figure (some OpenAI-compatible providers send an `estimated_cost` field in `usage`), it can be recorded alongside the tokens, as a check only; billing still prices tokens per model (D11).
 
 ---
 
@@ -450,13 +481,13 @@ The sum of `hosting = external` tokens across all tenants, plus the unattributed
 | `src/admin_master_control/accounting_store.py` (new) | The read-only SQL against the core, the measurement table, the advisory-locked scheduler. |
 | `src/admin_master_control/accounting_api.py` (new) | The router: allowlist and trusted-proxy check, bearer check, rate limit, parameter validation, error mapping. |
 | `src/admin_master_control/auth.py` | Refuse the accounting secret on the existing administrator routes. |
-| `src/admin_master_control/app.py` | Mount the router only when tokens and allowlist are both set; start the scheduler; readiness checks (disabled, short secret, open allowlist, age of the last measurement). |
+| `src/admin_master_control/app.py` | The local accounting-only listener (§3.3) beside the two existing ones. Mount the router when tokens are set: on the local listener always, on the public one only with an allowlist. Start the scheduler; readiness checks (disabled, short secret, open allowlist, age of the last measurement). |
 | `src/admin_master_control/accounting_store.py` | Also: the read-only connections to the csai and discussion databases, and the AI usage query. |
 | `src/tests/test_accounting_*.py` (new) | See §7. |
 | `README.md` | An accounting section: configuration, rotation, the allowlist, `final`, and the direct-database read (D3). |
 | `scripts/Ansible/roles/admin_master_control/…` + group_vars | The three new variables, plus `AMC_CSAI_PG_DATABASE` and `AMC_DISCUSSION_PG_DATABASE`. Check that the nginx `management` vhost sets `X-Forwarded-For` rather than appending to it. |
 | **convert_search_ai:** `providers/base.py` | `report_usage()` always records; it takes input, cached input, output, and whether usage was reported. The attribution context variable and its setter. |
-| **convert_search_ai:** `providers/chat.py`, `providers/embeddings.py` | Pass cached input tokens; read usage from the embedding responses; record unmetered calls with character counts; try to read final usage on early close. |
+| **convert_search_ai:** `providers/chat.py`, `providers/embeddings.py` | Pass cached input tokens; read usage from the embedding responses; record cancelled calls with `outcome = cancelled`, and unmetered calls with character counts; try to read final usage on early close. |
 | **convert_search_ai:** `usage_record.py` (new) | The `llm_usage` table, the insert, the failure metric, the monthly retention job. |
 | **convert_search_ai:** the entry points (chat WebSocket, headless routes, extraction job runner, prompt builder, indexer, search, reconcile sweep) | Set the attribution context: tenant, feature, origin, request id. |
 | **convert_search_ai:** `config.py` + Ansible role | `CSAI_CHAT_PROVIDER_NAME`, `CSAI_EMBEDDING_PROVIDER_NAME`, `CSAI_EXTRACT_PROVIDER_NAME` and a `hosting` flag for each. |
@@ -489,18 +520,25 @@ There is **no change to the core**. csai and discussion change only to record AI
   - the time-weighted average, the level carried in from before `from`, gaps in the measurements, and measurements on the boundary.
 - **Access:**
   - from outside the allowlist, `403` without the token being checked;
-  - an allowlist of several entries, mixing single addresses and ranges, IPv4 and IPv6, admits each and refuses an address in none; an invalid entry refuses everything;
+  - an allowlist of several entries, mixing single addresses and ranges, IPv4 and IPv6, admits each and refuses an address in none; an invalid entry refuses every remote call; an empty allowlist leaves `/readyz` green;
+  - the local listener admits a call with a valid token and an empty allowlist, and still refuses a bad token;
+  - the local listener serves nothing outside `/v1/accounting/*`;
+  - on the public listener, a request from the trusted proxy with no `X-Forwarded-For` is refused, and one whose `X-Forwarded-For` is `127.0.0.1` is judged as that address against the allowlist, never as local;
+  - with tokens and no allowlist, the public listener returns `404` for accounting routes;
+  - the Ansible check fails if a vhost template proxies to the local port;
   - a spoofed `X-Forwarded-For` from an untrusted peer is ignored;
   - a wrong, short or missing token gives an identical `401`;
   - both secrets work during a rotation;
   - an admin JWT is refused here, and the accounting secret is refused on admin routes;
-  - with tokens or allowlist unset, `404`.
+  - with no tokens, `404` on both listeners.
 - **AI usage (csai and discussion):**
   - every provider class records exactly one row per call, with the right provider name, model and hosting;
   - two extraction models, or a model changed between calls, produce separate per-model totals;
   - input, cached input and output stay separate (Anthropic and OpenAI-compatible response shapes, streamed and not);
   - embeddings record their tokens; the hash embedder records nothing;
-  - a stream closed early with no usage chunk records an unmetered row with character counts, and no invented token count;
+  - a stream closed early records `outcome = cancelled`: with the provider's tokens when the final usage arrived, otherwise as unmetered with character counts and no invented token count;
+  - each cancellation path (user stop, page closed, WebSocket or research stream disconnected, headless run cancelled) records `cancelled`, not `ok` or `error`;
+  - cancelled calls appear only in the `cancelled` block and `cancelled_calls`, never in the completed totals;
   - a provider error after usage was reported still records, with `outcome = error`;
   - a call with no attribution context records as `unattributed`;
   - a failed insert does not fail the model call, and increments the failure metric;
@@ -516,7 +554,7 @@ There is **no change to the core**. csai and discussion change only to record AI
 4. Check that A and B count on that day and C does not, and that the `svc-*` worker activity triggered by the uploads does not count.
 5. Upload a file and add a second version: `active` grows by both versions. Generate a preview: `renditions` grows and `active` does not change. Delete the file: its versions move from `active` to `deleted`, and its preview stays in `renditions` and appears in `of_deleted`. Restore it: everything moves back. Cull the old version: `active` drops by that version. At every step the classes add up to the total.
 6. Time a one-month window on the dev ledger.
-7. AI usage, with csai pointed at a fake OpenAI-compatible endpoint that returns known usage figures: ask one chat question, run one headless extraction, upload one document (indexing embeddings), and run one search. Check that `/ai` reports exactly the fake's tokens per feature, with input, cached input and output kept separate. Then cancel a chat mid-answer and check it appears as one unmetered call.
+7. AI usage, with csai pointed at a fake OpenAI-compatible endpoint that returns known usage figures: ask one chat question, run one headless extraction, upload one document (indexing embeddings), and run one search. Check that `/ai` reports exactly the fake's tokens per feature, with input, cached input and output kept separate. Then cancel a chat mid-answer and check it appears once in that model's `cancelled` block and in the chat feature's `cancelled_calls`, and not in the completed totals. Run it once with the fake sending a final usage chunk after the cancel, and once without (an unmetered cancelled call).
 
 **Before the first billed period:** correct the stale sizes in production (§2.4). This needs a separate go-ahead.
 
@@ -533,14 +571,14 @@ Everything is built on one branch name, `feat/usage-accounting-api`, in each rep
 5. The console's AI usage endpoint.
 6. The batch endpoint, readiness, metrics, README.
 7. Ansible variables and the nginx header check. Deploy everything to dev and run the live test.
-8. Review, then merge each repo's branch to its default branch and deploy all of it together when you ask: csai, discussion and the console in one release. AI usage recording starts in production at that release. The API stays disabled until the secret and allowlist are set in the vault.
+8. Review, then merge each repo's branch to its default branch and deploy all of it together when you ask: csai, discussion and the console in one release. AI usage recording starts in production at that release. The API stays disabled until the secret is set in the vault. It then answers local callers; remote callers also need allowlist entries.
 
 ---
 
 ## 9. Still open
 
-- **Which addresses go in the allowlist** (a deployment setting, not a design question). `AMC_ACCOUNTING_ALLOWED_CIDRS` must list the public IP addresses that requests to this API come from. Those depend on the billing system, which hasn't been chosen. Nothing in the build waits on it: the API stays off until the setting is filled in at deploy time. Once a billing system is chosen:
-  - **A script or service on our own server** calls the API: list that server's public IP.
+- **Which addresses go in the allowlist** (a deployment setting, not a design question). `AMC_ACCOUNTING_ALLOWED_CIDRS` must list the public IP addresses that requests to this API come from. This is only needed for a billing system that calls from **another machine**; localhost is always allowed (D13). Nothing in the build waits on it: the API stays off until the setting is filled in at deploy time. Once a billing system is chosen:
+  - **A script or service on our own server**, such as a Stripe integration: **nothing to list.** It calls the local listener (§3.3, D13). This is expected to be the usual case.
   - **A hosted billing service** calls the API: list the outgoing IPs it publishes.
-  - **A hosted service with changing or unpublished addresses**, or one that expects usage to be **sent** to it: run a small job on our own server that reads this API and passes the figures on, and list only that server. The API is the same in every case.
-- **Whether DeepInfra reports usage for a cancelled stream**, which decides how many calls end up unmetered (§5.3). Measured during implementation.
+  - **A hosted service with changing or unpublished addresses**, or one that expects usage to be **sent** to it: run a small job on our own server that reads this API through the local listener and passes the figures on. Nothing needs listing. The API is the same in every case.
+- **How often DeepInfra reports usage for a cancelled stream.** Cancelled calls are tracked either way (D12); this decides how many of them carry token counts and how many only character counts (§5.3). Measured during implementation.
