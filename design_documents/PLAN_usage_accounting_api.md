@@ -1,6 +1,6 @@
 # Plan: per-tenant usage accounting API
 
-**Status:** revised after review, 2026-11-28. Nothing is implemented.
+**Status:** revised after review, 2026-11-28 (third revision: storage reported in three classes). Nothing is implemented.
 **Repo:** `admin_master_control` (the management console), branch `feat/usage-accounting-api` off `main`.
 **Related:** `PROPOSAL_platform_observability.md` §2 and §7. This plan is the first, narrow piece of the metering that proposal describes.
 
@@ -15,7 +15,7 @@ An external billing system measures each tenant's usage for metered billing: a p
 | Measure | What is reported |
 |---|---|
 | **Active users** | The **peak daily active users** in a window, plus the number of distinct people active in it. |
-| **Active storage** | The bytes of active data the tenant holds: now, at the peak, and on average over a window. |
+| **Storage** | Bytes, files and versions in three classes, **active**, **deleted** and **renditions**, each now, at the peak, and on average over a window. |
 
 Every window is a **parameter of the call** (`from`, `to`, `tz`).
 
@@ -24,7 +24,7 @@ Every window is a **parameter of the call** (`from`, `to`, `tz`).
 | # | Decision |
 |---|---|
 | D1 | Active users are measured as the **daily peak**. There is no concurrent-session measure and no idle-time parameter. |
-| D2 | Storage reports **active data only**: the current version of each live file. Version history, the bin and renditions are **not** reported. The billing system covers them with a margin. |
+| D2 | Storage is reported in **three classes**: **active** (every retained version of each live file, earlier versions included), **deleted** (files in the bin, including everything under a deleted folder) and **renditions**. All three are reported because they are important metrics whatever the billing model. Billing is expected to use active storage and cover the other two with a margin, but that is the billing system's choice. (Revised twice on 2026-11-28: back versions were first left out, then deleted and renditions were added to the report.) |
 | D3 | The core's database tables are the source of truth, and are read directly through a read-only connection. The rows that are still active cover the windows billing is run for. |
 | D4 | An **IP allowlist is required** as well as the bearer secret. |
 | D5 | **Administration tasks do not count as activity.** Someone who only manages users and roles is not an active user. |
@@ -41,8 +41,17 @@ Every window is a **parameter of the call** (`from`, `to`, `tz`).
    - The console therefore computes the figure itself.
 2. **Where the bytes are.**
    - `tenant_<id>.versions.size` has one row per stored version, and `files.size` mirrors the current one.
-   - **Active data** is the newest version of each file that is not deleted, has no deleted ancestor, is not a folder, and is not a rendition.
    - A rendition is a hidden child whose parent is a *file*, not a folder.
+   - Every version row of every non-folder file falls into exactly one class, so the three add up to the tenant's total:
+
+     | Class | Rule |
+     |---|---|
+     | **renditions** | The file is a rendition. This applies whether its source file is live or deleted, so the class is all derived data. The part that is in the bin (its source was deleted, or the rendition itself was soft-deleted) is also shown separately as `renditions.of_deleted`. Whether the conversion pipeline soft-deletes a rendition it replaces has to be checked: if it does, those would make `of_deleted` read high, and they would be better reported apart. |
+     | **deleted** | Not a rendition, and the file or one of its ancestors is soft-deleted. It is restorable with Undelete. |
+     | **active** | Everything else: every version of each live file, earlier versions included. |
+
+   - Erased files contribute nothing, because erasure destroys their version rows.
+   - A version cull (`CULL_VERSIONS`) deletes version rows, so culling history lowers whichever class the file is in. The object-store copies a cull leaves behind are a platform cost and are not reported.
 3. **`versions.size` is the logical size, not the stored size.**
    - Storage v2 compresses blocks where it is permitted to, and adds encryption overhead, so the bytes stored differ from the bytes uploaded.
    - Logical bytes are what a customer can check against what they uploaded, and they don't change if the platform's compression changes.
@@ -126,7 +135,7 @@ Everything is under `/v1/accounting`.
 |---|---|
 | `GET /v1/accounting/tenants` | Every tenant in `public.tenants` with `state` and `state_since`, including suspended and decommissioned ones, so the billing system sees a tenant stop rather than inferring it from missing data. |
 | `GET /v1/accounting/tenants/{tenant}/users` | Active users in the window (§5.1). |
-| `GET /v1/accounting/tenants/{tenant}/storage` | Active storage in the window: level at the end, peak, average (§5.2). Without `from`/`to` it measures **now**. |
+| `GET /v1/accounting/tenants/{tenant}/storage` | Storage in the window, per class: level at the end, peak, average, plus file and version counts at the end (§5.2). Without `from`/`to` it measures **now**. |
 | `GET /v1/accounting/tenants/{tenant}/usage` | Both of the above in one response. |
 | `GET /v1/accounting/usage` | `usage` for every tenant: the batch call for a billing run. Same parameters. |
 
@@ -148,10 +157,31 @@ Everything is under `/v1/accounting`.
     "members_at_end": 47
   },
   "storage": {
-    "unit": "bytes (logical, active data)",
-    "active_at_end": 97000000000,
-    "peak": {"value": 98200000000, "at": "2026-11-27T14:00:00Z"},
-    "average": 95100000000,
+    "unit": "bytes (logical)",
+    "active": {
+      "at_end": 97000000000,
+      "peak": {"value": 98200000000, "at": "2026-11-27T14:00:00Z"},
+      "average": 95100000000,
+      "files_at_end": 18342, "versions_at_end": 40117
+    },
+    "deleted": {
+      "at_end": 4800000000,
+      "peak": {"value": 6100000000, "at": "2026-11-09T10:00:00Z"},
+      "average": 5200000000,
+      "files_at_end": 911, "versions_at_end": 1404
+    },
+    "renditions": {
+      "at_end": 6049018880,
+      "peak": {"value": 6049018880, "at": "2026-11-30T23:00:00Z"},
+      "average": 5700000000,
+      "files_at_end": 15220, "versions_at_end": 15988,
+      "of_deleted": {"at_end": 310000000}
+    },
+    "total": {
+      "at_end": 107849018880,
+      "peak": {"value": 108900000000, "at": "2026-11-27T14:00:00Z"},
+      "average": 106000000000
+    },
     "coverage": {"expected_measurements": 720, "present": 720}
   }
 }
@@ -229,34 +259,48 @@ Invariant, tested: `peak_daily_active ≤ distinct_active ≤` the people with a
 
 **Cost.** The batch call goes through tenants one at a time, so the core database sees one scan at a time. On current volumes a one-month window should take well under a second per tenant; this is measured before relying on it (§7).
 
-### 5.2 Active storage
+### 5.2 Storage: active, deleted, renditions
 
 The core has no history of storage levels, so a window query needs measurements taken over time. The console measures **every hour** and keeps the results in its own database.
 
-**Measurement query** (per tenant, read-only, on `AMC_CORE_PG_*`): the size of the newest version of every active file.
+**Measurement query** (per tenant, read-only, on `AMC_CORE_PG_*`): one pass over every version row, classified as in §2.2.
 ```sql
-WITH RECURSIVE dead AS (            -- deleted folders and everything beneath them
+WITH RECURSIVE dead AS (            -- soft-deleted nodes and everything beneath them
   SELECT uid FROM "tenant_<id>".files WHERE deleted
   UNION
   SELECT f.uid FROM "tenant_<id>".files f JOIN dead d ON f.parent_uid = d.uid)
-SELECT COALESCE(SUM(v.size), 0)
-  FROM "tenant_<id>".files f
-  JOIN "tenant_<id>".files p ON p.uid = f.parent_uid AND p.is_container   -- not a rendition
-  JOIN LATERAL (SELECT size FROM "tenant_<id>".versions
-                 WHERE file_uid = f.uid
-                 ORDER BY version_timestamp DESC LIMIT 1) v ON true
- WHERE NOT f.is_container AND NOT f.deleted AND NOT f.erased
-   AND f.uid NOT IN (SELECT uid FROM dead);
+, classified AS (
+  SELECT f.uid, v.size,
+         NOT p.is_container           AS is_rendition,   -- parent is a file
+         (f.uid IN (SELECT uid FROM dead)) AS in_bin
+    FROM "tenant_<id>".files f
+    JOIN "tenant_<id>".files p    ON p.uid = f.parent_uid
+    JOIN "tenant_<id>".versions v ON v.file_uid = f.uid
+   WHERE NOT f.is_container AND NOT f.erased)
+SELECT CASE WHEN is_rendition THEN 'renditions'
+            WHEN in_bin       THEN 'deleted'
+            ELSE                   'active' END AS class,
+       is_rendition AND in_bin                  AS rendition_of_deleted,
+       COALESCE(SUM(size), 0)                   AS bytes,
+       COUNT(DISTINCT uid)                      AS files,
+       COUNT(*)                                 AS versions
+  FROM classified
+ GROUP BY 1, 2;
 ```
-- Top-level files have the tenant root as their parent. The root is a folder, but the join above has to be checked against how the root is stored.
-- "Newest version" must follow the core's own ordering for version ids, including the `<ts>-N` suffix. That ordering is covered by `test_version_selection`; the SQL must match it, or it must be confirmed that ordering by text is equivalent.
+- A rendition of a deleted file is in `dead` because its parent is, so `rendition_of_deleted` falls out of the same recursion.
+- Top-level files have the tenant root as their parent. How the root is stored has to be checked: if it has no `files` row, the join to `p` must become a `LEFT JOIN` that treats a missing parent as a folder, or every top-level file goes uncounted.
+- Every version is summed, so no "newest version" ordering is needed and the `<ts>-N` version ids raise no ordering question.
+- Two versions sharing one stored blob (copy, restore) are each counted at their logical size. That is what the customer sees as two versions.
 
 **Measurement table**, in the console's own database:
 ```sql
 CREATE TABLE IF NOT EXISTS usage_storage_snapshot (
   tenant_id      TEXT        NOT NULL,
   taken_at       TIMESTAMPTZ NOT NULL,
-  active_bytes   BIGINT      NOT NULL,
+  active_bytes        BIGINT NOT NULL, active_files     BIGINT NOT NULL, active_versions     BIGINT NOT NULL,
+  deleted_bytes       BIGINT NOT NULL, deleted_files    BIGINT NOT NULL, deleted_versions    BIGINT NOT NULL,
+  rendition_bytes     BIGINT NOT NULL, rendition_files  BIGINT NOT NULL, rendition_versions  BIGINT NOT NULL,
+  rendition_of_deleted_bytes BIGINT NOT NULL,
   method_version TEXT        NOT NULL,
   PRIMARY KEY (tenant_id, taken_at));
 ```
@@ -269,14 +313,15 @@ CREATE TABLE IF NOT EXISTS usage_storage_snapshot (
 - A failure is recorded as a missing row and counted in `amc_storage_snapshot_failures_total`. It never writes a guessed row.
 
 **Over a window:**
-- `active_at_end` = the last measurement before `to`.
-- `peak` = the largest measurement in the window.
+Computed the same way for each class and for the total:
+- `at_end` = the last measurement before `to`. File and version counts are reported at the end only.
+- `peak` = the largest measurement in the window. The classes peak at different hours, so the total's peak is generally **less** than the sum of the three class peaks. The averages and the end values do add up.
 - `average` = a time-weighted average. Each measurement holds until the next one, the level entering the window is the last measurement at or before `from`, and everything is clipped to `[from, to)`.
-- The billing system chooses which of these to bill overages on.
+- The billing system chooses which class and which of these figures to bill on.
 
 **Live call** (no window): runs the query on the spot and returns `"live": true`. It writes no row.
 
-**Limitation:** a file uploaded and deleted between two measurements is not seen. With hourly measurements that is at most an hour of the bytes involved, which is immaterial for data overages billed per month.
+**Limitation:** a change that happens and is undone between two measurements is not seen, such as an upload deleted within the hour. With hourly measurements that is at most an hour of the bytes involved, which is immaterial for data overages billed per month.
 
 ---
 
@@ -285,7 +330,7 @@ CREATE TABLE IF NOT EXISTS usage_storage_snapshot (
 | File | Change |
 |---|---|
 | `src/admin_master_control/config.py` | The `AMC_ACCOUNTING_*` fields, plus parsing and validation for the token list and CIDR list. |
-| `src/admin_master_control/accounting.py` (new) | The activity allowlist, actor canonicalisation, the daily peak, the storage window arithmetic. Pure functions. |
+| `src/admin_master_control/accounting.py` (new) | The activity allowlist, actor canonicalisation, the daily peak, the per-class storage window arithmetic. Pure functions. |
 | `src/admin_master_control/accounting_store.py` (new) | The read-only SQL against the core, the measurement table, the advisory-locked scheduler. |
 | `src/admin_master_control/accounting_api.py` (new) | The router: allowlist and trusted-proxy check, bearer check, rate limit, parameter validation, error mapping. |
 | `src/admin_master_control/auth.py` | Refuse the accounting secret on the existing administrator routes. |
@@ -313,8 +358,10 @@ There is **no change to the core** or any other service. The shared `metrics.py`
   - `user`/`admin` category events, so an admin-only account is not active;
   - core events that belong to share-link requests.
 - **Storage:**
-  - files under a deleted folder, renditions, older versions and erased files are excluded;
-  - the newest version is chosen correctly when two share a timestamp (`<ts>-N`);
+  - classification: a live file's versions are `active`; a file under a deleted folder is `deleted`; a rendition of a live file and of a deleted one are both `renditions`, the latter also in `of_deleted`; an erased file is in no class;
+  - the three classes add up to the total, for bytes, files and versions;
+  - every version is counted, including two with the same timestamp (`<ts>-N`), and a cull lowers the right class;
+  - a top-level file is counted (the root parent case);
   - the time-weighted average, the level carried in from before `from`, gaps in the measurements, and measurements on the boundary.
 - **Access:**
   - from outside the allowlist, `403` without the token being checked;
@@ -330,7 +377,7 @@ There is **no change to the core** or any other service. The shared `metrics.py`
 2. User B works **only** over WebDAV with a service credential.
 3. User C, a tenant admin, only changes a role.
 4. Check that A and B count on that day and C does not, and that the `svc-*` worker activity triggered by the uploads does not count.
-5. Upload, add a version, delete, then restore, and check `active` follows only the current, live data.
+5. Upload a file and add a second version: `active` grows by both versions. Generate a preview: `renditions` grows and `active` does not change. Delete the file: its versions move from `active` to `deleted`, and its preview stays in `renditions` and appears in `of_deleted`. Restore it: everything moves back. Cull the old version: `active` drops by that version. At every step the classes add up to the total.
 6. Time a one-month window on the dev ledger.
 
 **Before the first billed period:** correct the stale sizes in production (§2.4). This needs a separate go-ahead.
@@ -341,7 +388,7 @@ There is **no change to the core** or any other service. The shared `metrics.py`
 
 1. Config, the allowlist, the token check and an empty router, with the access tests. This is the security boundary, so it lands first.
 2. Active users. Check the allowlist and the share-link rule against **real** events from the dev ledger, then build the daily peak and its tests.
-3. Active storage: the measurement query, the table and scheduler, the window arithmetic, the live call.
+3. Storage: the classifying query, the table and scheduler, the per-class window arithmetic, the live call.
 4. The batch endpoint, readiness, metrics, README.
 5. Ansible variables and the nginx header check. Deploy to dev and run the live test.
 6. Review, then merge to `main` and deploy when you ask. Production stays disabled until the secret and allowlist are set in the vault.
