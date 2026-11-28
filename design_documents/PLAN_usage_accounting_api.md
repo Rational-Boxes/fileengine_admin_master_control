@@ -1,6 +1,6 @@
 # Plan: per-tenant usage accounting API
 
-**Status:** revised after review, 2026-11-28 (fourth revision: AI token usage added). Nothing is implemented.
+**Status:** revised after review, 2026-11-28 (sixth revision: sharing is not activity; several allowlist entries; tokens per model). Nothing is implemented.
 **Repo:** `admin_master_control` (the management console), branch `feat/usage-accounting-api` off `main`.
 **Related:** `PROPOSAL_platform_observability.md` §2 and §7. This plan is the first, narrow piece of the metering that proposal describes.
 
@@ -30,6 +30,11 @@ Every window is a **parameter of the call** (`from`, `to`, `tz`).
 | D4 | An **IP allowlist is required** as well as the bearer secret. |
 | D5 | **Administration tasks do not count as activity.** Someone who only manages users and roles is not an active user. |
 | D6 | **AI usage is reported as token counts**, so AI service costs can be passed on. The API reports tokens, not money; the billing system applies each provider's per-model rates. (Added 2026-11-28.) |
+| D7 | **Platform re-indexes are excluded from tenant AI usage.** AI spending the platform causes for its own reasons, such as re-indexing after an embedding model change or the reconcile sweep, is never reported against a tenant. |
+| D8 | **One billing solution, one release.** The csai and discussion recording, the console API and the Ansible changes are built and released together, not staged. AI usage is internal reporting, so there is no rush to start counting ahead of the rest. |
+| D9 | **Sharing is not activity.** Creating, changing or revoking a share (an ACL grant or a share link) does not make anyone active, and neither does someone else using a share. A removed user's open share links therefore never keep them counted as active. |
+| D10 | **The IP allowlist takes several entries**, each a single address or a range, IPv4 or IPv6. |
+| D11 | **AI tokens are tracked per model**, because each model is priced differently. Every call records the exact model it used, and every report is broken down by model first. |
 
 **Out of scope:** invoices and pricing (including AI prices); egress and conversion time; a console UI for usage. Any of these could come later on top of the same module.
 
@@ -93,7 +98,7 @@ Every window is a **parameter of the call** (`from`, `to`, `tz`).
 | Variable | Meaning |
 |---|---|
 | `AMC_ACCOUNTING_TOKENS` | Comma-separated bearer secrets. Two values allow rotation: add the new one, move the billing system over, remove the old one. |
-| `AMC_ACCOUNTING_ALLOWED_CIDRS` | **Required.** Comma-separated source networks allowed to call the API, such as the billing system's egress addresses (`203.0.113.10/32`). |
+| `AMC_ACCOUNTING_ALLOWED_CIDRS` | **Required.** Any number of comma-separated entries (D10), each a single address (`203.0.113.10`, read as `/32`, or `/128` for IPv6) or a range (`198.51.100.0/24`, `2001:db8::/48`). For example, the billing system's egress addresses plus an operator's network. An invalid entry makes `/readyz` red and the API refuses every call, rather than silently dropping that entry. |
 | `AMC_ACCOUNTING_TRUSTED_PROXIES` | The address of the nginx in front of the console. The client address is taken from `X-Forwarded-For` **only** when the connection comes from one of these. Otherwise the socket peer is used, so a client cannot spoof the header to get past the allowlist. |
 | `AMC_ACCOUNTING_MAX_WINDOW_DAYS` | The longest window one call may ask for. Default 93. |
 | `AMC_ACCOUNTING_SETTLE_MINUTES` | How long after `to` a window is reported as final (§4.4). Default 15. |
@@ -211,7 +216,6 @@ Everything is under `/v1/accounting`.
        "calls": 3300, "input_tokens": 410000, "output_tokens": 0, "unmetered_calls": 0,
        "by_feature": {"comment_index": {"calls": 3300, "input_tokens": 410000}}}
     ],
-    "platform_initiated": {"calls": 0, "input_tokens": 0, "output_tokens": 0},
     "coverage": {"recorders": ["csai", "discussion"], "first_record": "2026-12-03T00:00:00Z"}
   }
 }
@@ -251,16 +255,18 @@ The logic is in a new `accounting.py` of pure functions over query results, test
    |---|---|---|
    | `access` | yes | reading, downloading, previewing, listing |
    | `mutate` | yes | uploading, editing, moving, deleting, restoring |
-   | `permission` | yes | sharing a file or folder with someone, which ordinary users do on their own files |
+   | `permission` | **no** | sharing a file or folder with someone, or changing who can see it (D9) |
    | `auth` | only `login_success`, `mfa_success`, `token_refresh` | signing in to use the product |
    | `user` | **no** | creating, inviting and removing accounts |
    | `admin` | **no** | tenant administration: roles, settings, policies |
 
    An administrator who also works with files is counted, for the file work. An account that only administers is not.
 3. **Not a platform identity.** `svc-*` accounts, anything in `ou=services`, and worker identities are excluded.
-4. **Not an outside share-link user.** `share:*` actors are excluded.
-   - Delegation trap: the core records a share-link download as if the link's **creator** did it, so the creator could appear active on a day they did nothing.
-   - Core events that belong to a share-link request are skipped; the share door's own event is the one recorded for it.
+4. **Not sharing, in either direction (D9).**
+   - `share:*` actors, the outside people using a share link, are excluded.
+   - Every event emitted by the share service itself is excluded: creating, changing, revoking or redeeming a link, and its video-viewing events. They are recognised by their emitting service or interface (`source_iface`), which is checked against real events during implementation.
+   - Delegation trap: the core records a share-link download as if the link's **creator** did it. Without a rule for it, a link someone else is using would keep its creator counted as active, even after the creator has been removed from the tenant, for as long as the link stays open.
+   - So core events that belong to a share-link request are skipped as well. A creator is active only on days they did something themselves.
    - How to recognise those core events is checked against real events during implementation (§8, step 2).
 
 **One person, one count.**
@@ -366,7 +372,7 @@ Every model call in csai already goes through one of a few provider classes (`pr
 3. **Embedding providers report too.** The OpenAI-compatible embeddings response (DeepInfra) carries `usage.prompt_tokens`, and Voyage returns `total_tokens`; both are currently ignored. They count as input tokens with zero output. The local `hash` embedder is not a model and records nothing.
 4. **Attribution comes from context, not parameters.** In the same style as `collect_usage`, the caller sets a context variable with `tenant`, `feature`, `origin` and `request_id`. The few entry points set it once: the chat WebSocket, the headless routes, the extraction job runner, the prompt builder, the indexer, the search route. Then no call between them needs to change.
    - `feature` is one of `chat`, `research`, `extract`, `prompt_builder`, `index`, `query`, `comment_index`, from a fixed list kept in code.
-   - `origin` is `tenant` (a person or a tenant's API key or folder action caused it) or `platform` (the platform did it for its own reasons: a re-index after an embedding model change, the reconcile sweep re-indexing files it found missing). AI spending caused by the platform is reported separately (`platform_initiated`), so it is not passed on to a customer by accident, and is still visible.
+   - `origin` is `tenant` (a person or a tenant's API key or folder action caused it) or `platform` (the platform did it for its own reasons: a re-index after an embedding model change, the reconcile sweep re-indexing files it found missing). Per D7, `platform` rows never appear in a tenant's figures. They are still recorded, so the all-tenants total can be checked against the provider's invoice (below).
    - The person or key is **not** stored in the usage record: tenant, feature and request id are enough for billing, and the request id leads to the audit event if a number is disputed.
 5. **A call with no attribution is still recorded**, under tenant `""` and feature `unattributed`, and counted in a metric. A missing context is a bug to fix, and dropping its tokens would hide the bug and lose real spending.
 6. **A call that reports no usage is recorded as `unmetered`.** This happens when a stream is closed early, before the closing usage chunk arrives, or with a provider that does not report usage. The record keeps the input and output **character** counts. The API returns these as `unmetered_calls`, **never converted to an estimated token count**, following §4.4's rule against presenting an estimate as a measurement. The billing system can decide how to treat them.
@@ -400,6 +406,7 @@ CREATE TABLE IF NOT EXISTS public.llm_usage (
 CREATE INDEX IF NOT EXISTS idx_llm_usage_tenant_ts ON public.llm_usage (tenant_id, ts);
 ```
 
+- **Model** is the exact model id sent to the provider, recorded on every call (D11). Tracking is per model, not per setting: when `CSAI_EXTRACT_MODELS` lists several models, or a model is changed in configuration partway through a month, each model's calls are recorded and reported separately. Every report groups by provider and model first, then by feature, so each model's tokens can be priced at that model's rate.
 - **Provider name** comes from configuration, not from the base URL guessed at call time: a new setting, such as `CSAI_CHAT_PROVIDER_NAME=deepinfra` beside the existing provider settings, because `openai-compatible` says how csai talks to a provider, not who bills for it. `hosting` is `self` for Ollama and any other local endpoint, so the billing system can price self-hosted models at its own compute rate, or at zero.
 - **Writing:** one insert per call. Model calls take seconds, so an insert is negligible next to them. The insert is synchronous and best-effort: if it fails, the call is not failed, the miss is logged, and `csai_llm_usage_write_failures_total` is incremented. An AI answer is not refused because of accounting, but a lost record is visible, and the console's `/readyz` reports a non-zero failure count.
 - **Retention:** 25 months, the same as the storage measurements. A monthly job removes older rows. One row per call is small, and at current volumes this is thousands of rows a day.
@@ -423,14 +430,14 @@ SELECT provider, model, hosting, feature, origin,
  GROUP BY 1, 2, 3, 4, 5;
 ```
 
-- Results from both services are merged, `origin = platform` rows are summed into `platform_initiated`, and the rest is grouped by provider and model with a per-feature breakdown.
+- Results from both services are merged and grouped by provider and model, with a per-feature breakdown. The query adds `AND origin = 'tenant'`, so platform re-indexes are excluded (D7).
 - With `series=true`, the same query is also grouped by `date_trunc('day', ts AT TIME ZONE :tz)`.
 - **`coverage.first_record`** is the earliest record for the tenant. Token counting starts when this ships, so a window that begins before it gets `final: true` with `first_record` later than `from`, meaning *nothing was recorded before this date*, not *no tokens were used*.
-- **Unattributed usage** (`tenant_id = ''`) appears only in the all-tenants call (`GET /v1/accounting/usage`), as its own entry, so the total spend can be checked against the provider's invoice.
+- **Unattributed and platform usage** appear only in the all-tenants call (`GET /v1/accounting/usage`), as two entries beside the tenants (`unattributed`, `platform`), clearly not tenants. That is so the total spend can be checked against the provider's invoice. Neither is ever added to a tenant.
 
 #### Checking against the provider's invoice
 
-The sum of `hosting = external` tokens across all tenants, plus the unattributed and platform-initiated rows, should match DeepInfra's monthly usage report to within the unmetered calls. That comparison is the conservation check for this measure (proposal §3): a growing difference means a call path that does not record. If DeepInfra's response includes a cost figure (some OpenAI-compatible providers send an `estimated_cost` field in `usage`), recording it as well would make the check direct. Whether it does needs checking.
+The sum of `hosting = external` tokens across all tenants, plus the unattributed and platform-initiated rows, should match DeepInfra's monthly usage report to within the unmetered calls. That comparison is the conservation check for this measure (proposal §3): a growing difference means a call path that does not record. The comparison is made **per model**, as DeepInfra's report is, so a gap points at the call path for a specific model. If DeepInfra's response includes a cost figure (some OpenAI-compatible providers send an `estimated_cost` field in `usage`), it can be recorded alongside the tokens, as a check only; billing still prices tokens per model (D11).
 
 ---
 
@@ -472,7 +479,8 @@ There is **no change to the core**. csai and discussion change only to record AI
   - `svc-*` and `share:*` actors;
   - denied and failed events;
   - `user`/`admin` category events, so an admin-only account is not active;
-  - core events that belong to share-link requests.
+  - `permission` events and every share-service event, so sharing alone makes no one active;
+  - core events that belong to share-link requests, including a removed user's open link being used after removal: that user is not counted.
 - **Storage:**
   - classification: a live file's versions are `active`; a file under a deleted folder is `deleted`; a rendition of a live file and of a deleted one are both `renditions`, the latter also in `of_deleted`; an erased file is in no class;
   - the three classes add up to the total, for bytes, files and versions;
@@ -481,6 +489,7 @@ There is **no change to the core**. csai and discussion change only to record AI
   - the time-weighted average, the level carried in from before `from`, gaps in the measurements, and measurements on the boundary.
 - **Access:**
   - from outside the allowlist, `403` without the token being checked;
+  - an allowlist of several entries, mixing single addresses and ranges, IPv4 and IPv6, admits each and refuses an address in none; an invalid entry refuses everything;
   - a spoofed `X-Forwarded-For` from an untrusted peer is ignored;
   - a wrong, short or missing token gives an identical `401`;
   - both secrets work during a rotation;
@@ -488,6 +497,7 @@ There is **no change to the core**. csai and discussion change only to record AI
   - with tokens or allowlist unset, `404`.
 - **AI usage (csai and discussion):**
   - every provider class records exactly one row per call, with the right provider name, model and hosting;
+  - two extraction models, or a model changed between calls, produce separate per-model totals;
   - input, cached input and output stay separate (Anthropic and OpenAI-compatible response shapes, streamed and not);
   - embeddings record their tokens; the hash embedder records nothing;
   - a stream closed early with no usage chunk records an unmetered row with character counts, and no invented token count;
@@ -496,7 +506,7 @@ There is **no change to the core**. csai and discussion change only to record AI
   - a failed insert does not fail the model call, and increments the failure metric;
   - a headless cache hit records nothing, and the headless daily limit still works;
   - **a guard test:** every code path that calls a provider runs inside an attribution context. It replaces the providers with fakes, drives each entry point, and fails on any unattributed record, so a new feature that forgets to set the context fails in CI rather than going unbilled.
-- **AI usage (console):** grouping and the per-feature breakdown; `platform_initiated` kept apart; a missing recorder database reported in `coverage`, not as zero; `first_record`; the half-open window; `series` by day in `tz`.
+- **AI usage (console):** grouping and the per-feature breakdown; platform rows absent from every tenant's figures and present only in the all-tenants `platform` entry; a missing recorder database reported in `coverage`, not as zero; `first_record`; the half-open window; `series` by day in `tz`.
 - **Errors:** `422` before retention; `final:false` inside the settle time; the `400` cases.
 
 **Live test** against the dev stack (`FE_PASS=… tests/test_e2e_accounting.sh`):
@@ -514,21 +524,23 @@ There is **no change to the core**. csai and discussion change only to record AI
 
 ## 8. Order of work
 
-1. AI usage recording in csai, on its own branch in that repo (`feat/llm-usage-record`): the table, `report_usage()` always recording, the embedding providers, the attribution context at every entry point, the guard test. It goes **first and ships on its own** when you approve, because token counts start the day it is deployed and cannot be reconstructed for earlier days.
-2. Config, the allowlist, the token check and an empty router, with the access tests. This is the security boundary of the console API.
-3. Active users. Check the allowlist and the share-link rule against **real** events from the dev ledger, then build the daily peak and its tests.
-4. Storage: the classifying query, the table and scheduler, the per-class window arithmetic, the live call.
-5. The console's AI usage endpoint, and the same recording in discussion.
+Everything is built on one branch name, `feat/usage-accounting-api`, in each repo it touches: admin_master_control, convert_search_ai, discussion_threaded_communication, scripts. It is released as **one** solution (D8).
+
+1. Config, the allowlist, the token check and an empty router, with the access tests. This is the security boundary of the API.
+2. Active users. Check the allowlist and the share-link rule against **real** events from the dev ledger, then build the daily peak and its tests.
+3. Storage: the classifying query, the table and scheduler, the per-class window arithmetic, the live call.
+4. AI usage recording in csai: the table, `report_usage()` always recording, the embedding providers, the attribution context at every entry point including `origin = platform` on re-indexes, the guard test. Then the same recording in discussion.
+5. The console's AI usage endpoint.
 6. The batch endpoint, readiness, metrics, README.
-7. Ansible variables and the nginx header check. Deploy to dev and run the live test.
-8. Review, then merge to `main` and deploy when you ask. Production stays disabled until the secret and allowlist are set in the vault.
+7. Ansible variables and the nginx header check. Deploy everything to dev and run the live test.
+8. Review, then merge each repo's branch to its default branch and deploy all of it together when you ask: csai, discussion and the console in one release. AI usage recording starts in production at that release. The API stays disabled until the secret and allowlist are set in the vault.
 
 ---
 
 ## 9. Still open
 
-- **The `permission` category.** A user sharing their own file counts as active; a tenant admin changing ACLs on a folder they don't otherwise use would also count. I don't think this is worth more machinery. Say if you'd rather exclude `permission` entirely.
-- **The billing system's egress addresses** for `AMC_ACCOUNTING_ALLOWED_CIDRS`, once the system is chosen.
-- **Platform-initiated AI spending.** I've proposed that a re-index the platform starts for its own reasons (an embedding model change, the reconcile sweep) is reported apart and not passed on. Say if a re-index should count against the tenant instead.
-- **Ship AI recording ahead of the rest?** Token counts can't be reconstructed for days before recording starts, so I'd deploy the csai part (§8 step 1) as soon as it is ready, before the console API exists.
-- **Whether DeepInfra reports cost and cancelled-stream usage**, which decides how direct the invoice check can be (§5.3) and how many calls end up unmetered.
+- **Which addresses go in the allowlist** (a deployment setting, not a design question). `AMC_ACCOUNTING_ALLOWED_CIDRS` must list the public IP addresses that requests to this API come from. Those depend on the billing system, which hasn't been chosen. Nothing in the build waits on it: the API stays off until the setting is filled in at deploy time. Once a billing system is chosen:
+  - **A script or service on our own server** calls the API: list that server's public IP.
+  - **A hosted billing service** calls the API: list the outgoing IPs it publishes.
+  - **A hosted service with changing or unpublished addresses**, or one that expects usage to be **sent** to it: run a small job on our own server that reads this API and passes the figures on, and list only that server. The API is the same in every case.
+- **Whether DeepInfra reports usage for a cancelled stream**, which decides how many calls end up unmetered (§5.3). Measured during implementation.
