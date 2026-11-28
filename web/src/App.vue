@@ -23,6 +23,7 @@ const nav = computed(() =>
   [
     { to: '/', label: 'Dashboard', role: SYSTEM_OBSERVER },
     { to: '/tenants', label: 'Tenants', role: SYSTEM_OBSERVER },
+    { to: '/usage', label: 'Usage', role: SYSTEM_OBSERVER },
     { to: '/jobs', label: 'Provisioning', role: SYSTEM_OBSERVER },
     { to: '/security', label: 'Security', role: SYSTEM_SECURITY },
     { to: '/queue', label: 'Acknowledgements', role: SYSTEM_SECURITY },

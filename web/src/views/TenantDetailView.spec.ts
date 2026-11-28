@@ -38,7 +38,9 @@ function tenant(over: Partial<TenantView> = {}): TenantView {
   } as TenantView
 }
 
-const stubs = { RouterLink: { template: '<a><slot /></a>' } }
+const stubs = { RouterLink: { template: '<a><slot /></a>' },
+                // Usage has its own spec; this file is about the provision button.
+                TenantUsageSection: { template: '<div />' } }
 
 async function view(t: TenantView, roles = [SYSTEM_OBSERVER, SYSTEM_TENANTS]) {
   setActivePinia(createPinia())

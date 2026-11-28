@@ -20,6 +20,10 @@ const routes: RouteRecordRaw[] = [
     meta: { role: SYSTEM_OBSERVER } },
   { path: '/tenants/:id', name: 'tenant', component: () => import('@/views/TenantDetailView.vue'),
     meta: { role: SYSTEM_OBSERVER } },
+  // PLAN_usage_accounting_api.md §6: viewing usage is the observer baseline;
+  // system_billing is for CHANGING what someone is billed, which this cannot do.
+  { path: '/usage', name: 'usage', component: () => import('@/views/UsageView.vue'),
+    meta: { role: SYSTEM_OBSERVER } },
   { path: '/jobs', name: 'jobs', component: () => import('@/views/JobsView.vue'),
     meta: { role: SYSTEM_OBSERVER } },
   { path: '/security', name: 'security', component: () => import('@/views/SecurityView.vue'),

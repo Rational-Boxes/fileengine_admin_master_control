@@ -722,3 +722,21 @@ Everything is built on one branch name, `feat/usage-accounting-api`, in each rep
   - **A hosted billing service** calls the API: list the outgoing IPs it publishes.
   - **A hosted service with changing or unpublished addresses**, or one that expects usage to be **sent** to it: run a small job on our own server that reads this API through the local listener and passes the figures on. Nothing needs listing. The API is the same in every case.
 - **How often DeepInfra reports usage for a cancelled stream.** Cancelled calls are tracked either way (D12); this decides how many of them carry token counts and how many only character counts (§5.3). Measured during implementation.
+
+---
+
+## 11. Implementation notes (2026-11-28)
+
+Built on `feat/usage-accounting-api` in admin_master_control, convert_search_ai, discussion_threaded_communication and scripts. Where the code differs from the plan above, the code is right and this says why:
+
+- **Who counts as active is decided by door as well as category.** Feature services (csai, discussion, difference, folder_actions) act under the user's name, and so do the core's events on their behalf, so counting by category alone made every user with a background index or comparison active every day. An event counts only if it came through a door a person operates: `http_bridge`, `rest`, `webdav_bridge` (seen through the core's events, which carry the calling service's id), `mcp` and `bcf` (`accounting.USER_DOORS`). `share` (D9) and `ldapadmin` (D5) are excluded by the same rule. `grpc`, a core call with no service identity, is excluded by default and can be added on a dev stack with `AMC_ACCOUNTING_USER_DOORS`.
+- **`token_refresh` does not count.** An idle open tab refreshes its token all day. Sign-in counts as `login_success`, `mfa_success`, `integration_exchange` and `sso_redeem`.
+- **`members_now`, not `members_at_end`.** LDAP keeps no history, so membership can only be reported as it is now.
+- **The ledger floor comes from audit_service's archive catalog** (`public.audit_archive_segments.cutoff`). The oldest row still in the table is not used: for a young tenant that is just its first event.
+- **AI attribution.** No code path calls a model while building a prompt set, so `prompt_builder` is reserved and prompt-set test runs record as `extract`. No re-index after an embedding model change exists yet; the reconcile walk and the startup sweep are the platform re-indexes. Discussion also records its search query embeddings as `query`.
+- **nginx appends to `X-Forwarded-For`** (`$proxy_add_x_forwarded_for`). The console believes only the last entry, which is the one nginx wrote, so no nginx change was needed.
+- **docker_unified does not run the console,** so it has no second port to add.
+- **`accounting_service.py`** holds the one `UsageService` both doors call; the UI's tiles and table live in `UsageView.vue` rather than separate components.
+- **The storage query** joins the bin set instead of `IN (subquery)`: 0.2 s instead of 8.8 s on the largest dev tenant. An independent ancestor-walk query gave identical totals per class.
+
+**Found while testing, not fixed here:** the dev audit consumer has been stuck since 2026-09-22 on one accountability record whose `source_iface` (`cli:e2e_1790112576`, 18 characters) does not fit `audit_log.source_iface VARCHAR(16)`. It is retried forever, so nothing after it was written to the default tenant's audit log. Production's service ids are all 16 characters or fewer today, but any longer one would stop the drain the same way.
