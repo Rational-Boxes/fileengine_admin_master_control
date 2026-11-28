@@ -1,6 +1,6 @@
 # Plan: per-tenant usage accounting API
 
-**Status:** revised after review, 2026-11-28 (ninth revision: localhost always allowed; the IP allowlist is optional). Nothing is implemented.
+**Status:** revised after review, 2026-11-28 (tenth revision: usage dashboard in the console). Nothing is implemented.
 **Repo:** `admin_master_control` (the management console), branch `feat/usage-accounting-api` off `main`.
 **Related:** `PROPOSAL_platform_observability.md` §2 and §7. This plan is the first, narrow piece of the metering that proposal describes.
 
@@ -37,8 +37,11 @@ Every window is a **parameter of the call** (`from`, `to`, `tz`).
 | D11 | **AI tokens are tracked per model**, because each model is priced differently. Every call records the exact model it used, and every report is broken down by model first. |
 | D12 | **Cancelled calls are their own metric.** A model call stopped before it finished (a chat the user stops or leaves, a cancelled research or extraction run) is reported apart from completed calls, per model and per feature. It is tracked even if it is not billed: the provider may still charge for it, and a high cancellation rate says something about the product. |
 | D13 | **Localhost is always an allowed source.** A billing integration (Stripe or similar) will often run on the same host as the platform, and needs no allowlist entry to call the API. The bearer secret is still required. See §3.3 for how *local* is decided. |
+| D14 | **The console has a usage dashboard** for deployment administrators. It shows exactly what the accounting API reports, and works whether or not the API is switched on. Viewing it needs `system_observer`, the role that already reads across tenants. (Added 2026-11-28.) |
 
-**Out of scope:** invoices and pricing (including AI prices); egress and conversion time; a console UI for usage. Any of these could come later on top of the same module.
+**Also in scope:** a **usage dashboard** in the console (§6), so administrators see the same numbers the billing system receives.
+
+**Out of scope:** invoices and pricing (including AI prices); egress and conversion time. Either could come later on top of the same module.
 
 ---
 
@@ -293,7 +296,7 @@ The logic is in a new `accounting.py` of pure functions over query results, test
    - Every event emitted by the share service itself is excluded: creating, changing, revoking or redeeming a link, and its video-viewing events. They are recognised by their emitting service or interface (`source_iface`), which is checked against real events during implementation.
    - Delegation trap: the core records a share-link download as if the link's **creator** did it. Without a rule for it, a link someone else is using would keep its creator counted as active, even after the creator has been removed from the tenant, for as long as the link stays open.
    - So core events that belong to a share-link request are skipped as well. A creator is active only on days they did something themselves.
-   - How to recognise those core events is checked against real events during implementation (§8, step 2).
+   - How to recognise those core events is checked against real events during implementation (§9, step 2).
 
 **One person, one count.**
 - Each distinct raw `actor` is resolved once per call through LDAP, matching `uid` **or** `mail`, to a canonical uid.
@@ -319,7 +322,7 @@ SELECT (date_trunc('day', ts AT TIME ZONE :tz))::date AS day, actor
 
 Invariant, tested: `peak_daily_active ≤ distinct_active ≤` the people with any event at all.
 
-**Cost.** The batch call goes through tenants one at a time, so the core database sees one scan at a time. On current volumes a one-month window should take well under a second per tenant; this is measured before relying on it (§7).
+**Cost.** The batch call goes through tenants one at a time, so the core database sees one scan at a time. On current volumes a one-month window should take well under a second per tenant; this is measured before relying on it (§8).
 
 ### 5.2 Storage: active, deleted, renditions
 
@@ -370,7 +373,7 @@ CREATE TABLE IF NOT EXISTS usage_storage_snapshot (
 - Rows are kept for 25 months (configurable). There is one row per tenant per hour.
 
 **Scheduler:**
-- A thread in the console process.
+- A thread in the console process. It runs whether or not the accounting API is switched on, because the dashboard (§6) uses the same measurements.
 - It runs on the hour, under a Postgres advisory lock so two console replicas don't both measure.
 - A failure is recorded as a missing row and counted in `amc_storage_snapshot_failures_total`. It never writes a guessed row.
 
@@ -470,9 +473,129 @@ SELECT provider, model, hosting, feature, origin,
 
 The sum of `hosting = external` tokens across all tenants, plus the unattributed and platform-initiated rows, including cancelled calls, should match DeepInfra's monthly usage report to within the unmetered calls. That comparison is the conservation check for this measure (proposal §3): a growing difference means a call path that does not record. The comparison is made **per model**, as DeepInfra's report is, so a gap points at the call path for a specific model. If DeepInfra's response includes a cost figure (some OpenAI-compatible providers send an `estimated_cost` field in `usage`), it can be recorded alongside the tokens, as a check only; billing still prices tokens per model (D11).
 
+## 6. Usage dashboard in the console
+
+A **Usage** page in the deployment console, plus a **Usage** section on each tenant's page. It is for deployment administrators: to see what each tenant uses, to check the numbers before the billing system takes them, and to spot problems in the measurement itself.
+
+### 6.1 Principles
+
+1. **The same numbers as the billing API.** The dashboard calls console routes that run the **same functions** (`accounting.py`, `accounting_store.py`) with the same parameters, and get the same response shapes. A test asserts that the two give identical figures for the same window (§8). An administrator who checks a tenant on the dashboard is looking at what the billing system received, not at a second calculation that might disagree.
+2. **Independent of the billing API being on.** Storage measurements and AI usage recording run whether or not `AMC_ACCOUNTING_TOKENS` is set, and the dashboard works on a deployment that has no billing system at all. These are platform metrics first (D2, D12). So the storage scheduler starts unconditionally, not only when the API is mounted. (This changes §5.2 and the `app.py` row in §7.)
+3. **Separate credentials, kept apart.** The dashboard's routes are under `/v1/usage/*` and take the administrator's session, never the accounting secret. The accounting routes keep refusing an administrator session (§3.2). The two share code, never a credential.
+4. **No personal data here either.** The dashboard shows counts, bytes and tokens, as the API does. It does **not** list who was active. A question about a particular person is answered from the audit ledger in the Security views, where access is already governed and itself audited.
+5. **Gaps look like gaps.** A missing storage measurement, a recorder database that isn't configured, or a window before `first_record` is drawn as a break in the chart and named in a notice. It is never drawn as zero. A window that isn't final yet carries a **Not final** badge.
+
+### 6.2 Access
+
+| Role | Can |
+|---|---|
+| `system_observer` | See the Usage page and every tenant's Usage section; export CSV. |
+| anyone else | Nothing. The route is guarded like the other observer pages (`meta: { role: SYSTEM_OBSERVER }`), and the API routes return `403`. |
+
+`system_billing` is not needed to **view** usage. `DEPLOYMENT_MANAGEMENT_INTERFACE.md` §6.1 keeps that role for changing what a customer is billed, which this dashboard cannot do. It writes nothing.
+
+### 6.3 Routes for the dashboard (administrator session)
+
+| Method and path | Same as |
+|---|---|
+| `GET /v1/usage` | `GET /v1/accounting/usage`, all tenants. Includes the `unattributed` and `platform` AI entries. |
+| `GET /v1/usage/tenants/{tenant}` | `GET /v1/accounting/tenants/{tenant}/usage`, always with `series=true`. |
+| `GET /v1/usage/tenants/{tenant}/storage/hourly` | Dashboard only: the raw hourly measurements for windows up to 14 days, for the detailed chart. Longer windows use the daily series. |
+| `GET /v1/usage/health` | Dashboard only: the measurement health in §6.4.4. |
+| `GET /v1/usage/export.csv`, `GET /v1/usage/tenants/{tenant}/export.csv` | The same figures as CSV (§6.4.5). |
+
+Parameters are the API's (`from`, `to`, `tz`), with the same validation, errors and `final` rules (§4.4).
+
+**Caching.** These are aggregate scans, and a dashboard is reloaded far more often than a billing run happens.
+- A **final** window's result never changes, so it is cached in memory keyed by tenant, window, `tz` and `method_version`, for as long as the process runs (bounded, least recently used out).
+- A window that **isn't final** is cached for 60 seconds.
+- The cache is per process and holds only aggregate figures. The **Refresh** button bypasses it.
+
+### 6.4 What the pages show
+
+#### 6.4.1 Period controls (both pages)
+
+- **This month**, **Last month**, **Last 30 days**, and a **custom** from/to.
+- A time zone selector, defaulting to UTC, because billing periods are UTC unless a contract says otherwise. The choice is remembered per browser.
+- The period and time zone are in the page URL (`?from=…&to=…&tz=…`), so a link to a view can be shared with another administrator.
+- **Refresh**, and the badge **Final** or **Not final — still settling** (§4.4).
+
+#### 6.4.2 The Usage page (`/usage`, new item in the console's navigation)
+
+**Tiles**, for all tenants together:
+- Tenants measured, with suspended or decommissioned ones counted separately.
+- Active users: the **sum of each tenant's peak daily active**, labelled as such. It is not a deployment-wide peak, because tenants peak on different days, and the label says so.
+- Storage at the end of the period: **active**, with **deleted** and **renditions** beside it.
+- AI tokens on external models: input and output, plus the number of cancelled calls.
+- **Unattributed AI calls**, shown in warning colour if there are any. Each one is a code path that doesn't set its context (§5.3).
+
+**Tenant table**, one row per tenant, sortable and filterable by state and by name:
+
+| Column | From |
+|---|---|
+| Tenant, state | `public.tenants` |
+| Peak daily active (and its day), distinct active, members | §5.1 |
+| Active, deleted, renditions at end; active peak | §5.2 |
+| AI input / output tokens (external models), cancelled calls | §5.3 |
+| Flags | Not final; storage coverage below 100%; window starts before AI `first_record` |
+
+Clicking a row opens that tenant's Usage section.
+
+**Charts:**
+- **Storage by class**, a stacked bar per tenant (top 15 by total, then *Others*). Shows at a glance which tenants carry deleted or rendition storage out of proportion to their active data, which is what the billing margin has to cover.
+- **AI tokens by model**, a stacked bar per tenant, one colour per model. Input and output are separate bars, because they are priced differently (D11).
+- **AI spending not billed to tenants:** the `platform` (re-index) and `unattributed` entries per model, so the platform's own AI cost is visible.
+
+#### 6.4.3 A tenant's Usage section (on `/tenants/:id`)
+
+- **Active users per day**: a bar chart over the period with the peak day marked, and members as a reference line, so assigned but unused seats are visible.
+- **Storage over time**: a stacked area of active, deleted and renditions. It uses the hourly measurements for windows up to 14 days and the daily peaks beyond that. Missing measurements show as breaks.
+- **AI tokens per day**: a stacked bar by model.
+- **AI by model and feature**: a table per model with calls, input, cached input and output tokens for each feature, plus a **cancelled** row per model (calls, tokens, unmetered calls and their character counts). Self-hosted models are marked *self-hosted*.
+- **File and version counts** per storage class at the end of the period.
+
+#### 6.4.4 Measurement health (on the Usage page)
+
+A panel that is empty when everything is fine. Otherwise it lists:
+- tenants with missing storage measurements in the period, and the time of the newest measurement (from `usage_storage_snapshot`);
+- recorder databases that aren't configured or can't be reached (`coverage.recorders`);
+- AI usage record write failures reported by csai or discussion (`*_llm_usage_write_failures_total`);
+- unattributed AI calls, by feature;
+- the ratio of unmetered to all calls per model, with cancelled calls shown apart;
+- for each tenant, the oldest day still in the ledger, so a period that can no longer be queried for active users (§4.4, `422`) is visible before anyone asks for it.
+
+This is the dashboard form of the conservation checks in the observability proposal (§3): measurement faults surface here before they reach an invoice.
+
+#### 6.4.5 Export
+
+- **Export CSV** on both pages: the tenant table, or one tenant's daily series.
+- The figures are exactly those the API returns. The file names the period, the time zone and `method_version` (`usage_2026-11_UTC_m1.csv`).
+- Bytes and tokens are exact integers in the CSV. Rounding is for display only.
+
+### 6.5 Presentation
+
+- Bytes are shown in binary units (GiB, TiB), with the exact figure in a tooltip. Tokens are shown as thousands or millions, also with the exact figure on hover. Dates are shown in the selected time zone.
+- Charts use the existing `BaseChart.vue`, themed from the console's own colour tokens in both its dark default and light theme. It registers ECharts' `MarkLine` and `MarkPoint` components for the peak marker and the members reference line. Stacked areas use the line chart it already loads.
+- Storage class colours and per-model colours stay the same everywhere they appear, on both pages and in every chart.
+- The tables scroll horizontally inside their card on a narrow screen; the page does not.
+
+### 6.6 Files
+
+| File | Change |
+|---|---|
+| `src/admin_master_control/usage_api.py` (new) | The `/v1/usage/*` routes: session auth requiring `SYSTEM_OBSERVER`, the cache, CSV export, the health query. Calls the same functions as `accounting_api.py`. |
+| `src/admin_master_control/app.py` | Mount `usage_api` always; start the storage scheduler always (§6.1, item 2). |
+| `web/src/services/api.ts` | Typed calls for the usage routes. |
+| `web/src/views/UsageView.vue` (new) | The Usage page. |
+| `web/src/components/usage/*.vue` (new) | `PeriodPicker`, `UsageTiles`, `TenantUsageTable`, `StorageChart`, `AiTokensChart`, `UsageHealth`, `TenantUsageSection`. |
+| `web/src/views/TenantDetailView.vue` | Include `TenantUsageSection`. |
+| `web/src/router/index.ts`, `web/src/App.vue` | The `/usage` route (`SYSTEM_OBSERVER`) and its navigation entry. |
+| `web/src/components/BaseChart.vue` | Register `MarkLineComponent` and `MarkPointComponent`. |
+| `web/src/**/*.spec.ts` | See §8. |
+
 ---
 
-## 6. Files to change
+## 7. Files to change
 
 | File | Change |
 |---|---|
@@ -481,9 +604,9 @@ The sum of `hosting = external` tokens across all tenants, plus the unattributed
 | `src/admin_master_control/accounting_store.py` (new) | The read-only SQL against the core, the measurement table, the advisory-locked scheduler. |
 | `src/admin_master_control/accounting_api.py` (new) | The router: allowlist and trusted-proxy check, bearer check, rate limit, parameter validation, error mapping. |
 | `src/admin_master_control/auth.py` | Refuse the accounting secret on the existing administrator routes. |
-| `src/admin_master_control/app.py` | The local accounting-only listener (§3.3) beside the two existing ones. Mount the router when tokens are set: on the local listener always, on the public one only with an allowlist. Start the scheduler; readiness checks (disabled, short secret, open allowlist, age of the last measurement). |
+| `src/admin_master_control/app.py` | The local accounting-only listener (§3.3) beside the two existing ones. Mount the accounting router when tokens are set: on the local listener always, on the public one only with an allowlist. Start the storage scheduler **always**, since the dashboard needs it with or without the API (§6.1); readiness checks (disabled, short secret, open allowlist, age of the last measurement). |
 | `src/admin_master_control/accounting_store.py` | Also: the read-only connections to the csai and discussion databases, and the AI usage query. |
-| `src/tests/test_accounting_*.py` (new) | See §7. |
+| `src/tests/test_accounting_*.py` (new) | See §8. |
 | `README.md` | An accounting section: configuration, rotation, the allowlist, `final`, and the direct-database read (D3). |
 | `scripts/Ansible/roles/admin_master_control/…` + group_vars | The three new variables, plus `AMC_CSAI_PG_DATABASE` and `AMC_DISCUSSION_PG_DATABASE`. Check that the nginx `management` vhost sets `X-Forwarded-For` rather than appending to it. |
 | **convert_search_ai:** `providers/base.py` | `report_usage()` always records; it takes input, cached input, output, and whether usage was reported. The attribution context variable and its setter. |
@@ -497,7 +620,7 @@ There is **no change to the core**. csai and discussion change only to record AI
 
 ---
 
-## 7. Tests
+## 8. Tests
 
 **Unit tests**, no database needed:
 - **Daily peak:**
@@ -546,6 +669,22 @@ There is **no change to the core**. csai and discussion change only to record AI
   - **a guard test:** every code path that calls a provider runs inside an attribution context. It replaces the providers with fakes, drives each entry point, and fails on any unattributed record, so a new feature that forgets to set the context fails in CI rather than going unbilled.
 - **AI usage (console):** grouping and the per-feature breakdown; platform rows absent from every tenant's figures and present only in the all-tenants `platform` entry; a missing recorder database reported in `coverage`, not as zero; `first_record`; the half-open window; `series` by day in `tz`.
 - **Errors:** `422` before retention; `final:false` inside the settle time; the `400` cases.
+- **Dashboard API:**
+  - for the same window and parameters, `/v1/usage/…` and `/v1/accounting/…` return identical figures (one test per measure);
+  - `/v1/usage/*` requires an administrator session with `system_observer` (`401` without, `403` with another role only), and refuses the accounting secret;
+  - it works with `AMC_ACCOUNTING_TOKENS` unset, and the storage scheduler runs then too;
+  - a final window is served from the cache, a non-final one expires after 60 seconds, and Refresh bypasses both;
+  - the CSV export carries exact integers and the period, time zone and `method_version` in its name;
+  - the health route reports a missing measurement, an unconfigured recorder, unattributed calls and write failures.
+- **Dashboard UI** (vitest, in the style of `TenantsView.spec.ts`):
+  - the route is guarded by `system_observer`, and the navigation entry is hidden without it;
+  - the period controls write and read the URL, and **This month** and **Last month** compute the right boundaries in the selected time zone, including across a DST change;
+  - a missing measurement is drawn as a break, never as zero, and a coverage or `first_record` notice appears;
+  - **Not final** appears for a settling window;
+  - the summed peak tile is labelled as a sum of peaks;
+  - unattributed AI calls turn the tile to warning colour;
+  - byte and token formatting, with exact values in tooltips;
+  - the health panel is empty when everything is fine.
 
 **Live test** against the dev stack (`FE_PASS=… tests/test_e2e_accounting.sh`):
 1. User A works through the web API.
@@ -560,7 +699,7 @@ There is **no change to the core**. csai and discussion change only to record AI
 
 ---
 
-## 8. Order of work
+## 9. Order of work
 
 Everything is built on one branch name, `feat/usage-accounting-api`, in each repo it touches: admin_master_control, convert_search_ai, discussion_threaded_communication, scripts. It is released as **one** solution (D8).
 
@@ -570,12 +709,13 @@ Everything is built on one branch name, `feat/usage-accounting-api`, in each rep
 4. AI usage recording in csai: the table, `report_usage()` always recording, the embedding providers, the attribution context at every entry point including `origin = platform` on re-indexes, the guard test. Then the same recording in discussion.
 5. The console's AI usage endpoint.
 6. The batch endpoint, readiness, metrics, README.
-7. Ansible variables and the nginx header check. Deploy everything to dev and run the live test.
-8. Review, then merge each repo's branch to its default branch and deploy all of it together when you ask: csai, discussion and the console in one release. AI usage recording starts in production at that release. The API stays disabled until the secret is set in the vault. It then answers local callers; remote callers also need allowlist entries.
+7. The usage dashboard: the `/v1/usage/*` routes and their tests first, then the Usage page, the tenant section, the health panel and export.
+8. Ansible variables and the nginx header check. Deploy everything to dev, run the live test, and compare the dashboard against the API for the live test's tenant.
+9. Review, then merge each repo's branch to its default branch and deploy all of it together when you ask: csai, discussion and the console in one release. AI usage recording starts in production at that release. The API stays disabled until the secret is set in the vault. It then answers local callers; remote callers also need allowlist entries.
 
 ---
 
-## 9. Still open
+## 10. Still open
 
 - **Which addresses go in the allowlist** (a deployment setting, not a design question). `AMC_ACCOUNTING_ALLOWED_CIDRS` must list the public IP addresses that requests to this API come from. This is only needed for a billing system that calls from **another machine**; localhost is always allowed (D13). Nothing in the build waits on it: the API stays off until the setting is filled in at deploy time. Once a billing system is chosen:
   - **A script or service on our own server**, such as a Stripe integration: **nothing to list.** It calls the local listener (§3.3, D13). This is expected to be the usual case.
