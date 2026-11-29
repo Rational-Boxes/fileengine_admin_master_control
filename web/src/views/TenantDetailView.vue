@@ -8,6 +8,7 @@ import { useRoute } from 'vue-router'
 import { apiError } from '@/services/client'
 import { tenants, type TenantView } from '@/services/api'
 import { SYSTEM_TENANTS, useSession } from '@/stores/session'
+import TenantUsageSection from '@/components/usage/TenantUsageSection.vue'
 
 const route = useRoute()
 const t = ref<TenantView | null>(null)
@@ -251,6 +252,9 @@ function copyZone() {
           <dd v-if="t.job_id" class="mono">{{ t.job_id }}</dd>
         </dl>
       </section>
+
+      <!-- Usage: the same figures the billing API reports for this tenant (§6.4.3). -->
+      <TenantUsageSection :tenant="t.tenant_id" />
     </template>
   </div>
 </template>

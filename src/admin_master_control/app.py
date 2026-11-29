@@ -33,6 +33,11 @@ from . import metrics as _fe_metrics
 from . import __version__
 from .administrators import AdministratorRegistry, bootstrap_owner, summarise
 from .api import build_router
+from .accounting import USER_DOORS
+from .accounting_api import AccountingGate, build_accounting_router
+from .accounting_service import UsageService
+from .accounting_store import StorageScheduler, readers_from_config
+from .usage_api import build_usage_router
 from .incidents import IncidentSource, from_config as incidents_from_config
 from .mfa import FactorStore, from_config as factors_from_config
 from .redactions import ErasureSource, StaticErasures
@@ -80,7 +85,9 @@ def build_app(config: Config,
               # NOT `registry`: that parameter is the AdministratorRegistry.
               tenant_registry: TenantRegistry | None = None,
               jobs: JobStore | None = None,
-              tls_probe=None) -> FastAPI:
+              tls_probe=None,
+              usage: UsageService | None = None,
+              accounting_gate: AccountingGate | None = None) -> FastAPI:
     """The API. Pure: takes its config, reads no environment, loads no dotenv —
     so a test can construct one without a deployment underneath it.
 
@@ -172,8 +179,48 @@ def build_app(config: Config,
         factors=app.state.factors,
         tls_probe=app.state.tls_probe,
     ))
+    # USAGE (PLAN_usage_accounting_api.md). The service is shared by the dashboard
+    # and the billing API so the two cannot compute a figure differently.
+    app.state.usage = usage if usage is not None else usage_from_config(config, app.state.directory)
+    app.state.accounting_gate = (accounting_gate if accounting_gate is not None
+                                 else AccountingGate.from_config(config))
+    # The dashboard: always, behind an administrator session (D14).
+    app.include_router(build_usage_router(config, app.state.usage))
+    # The billing API on THIS (public, nginx-fronted) listener only when an
+    # allowlist is configured. Without one it is reachable on the local listener
+    # alone (§3.3), and here it does not exist (404).
+    if app.state.accounting_gate.public_enabled:
+        app.include_router(build_accounting_router(config, app.state.usage,
+                                                   app.state.accounting_gate,
+                                                   listener="public"))
     mount_web(app)
     return app
+
+
+def user_doors(config: Config) -> frozenset:
+    listed = frozenset(d.strip() for d in config.accounting_user_doors.split(",") if d.strip())
+    return listed or USER_DOORS
+
+
+def usage_from_config(config: Config, directory) -> UsageService:
+    core, snaps, ai, tdir = readers_from_config(config, directory)
+    scheduler = StorageScheduler(core, snaps, interval_s=config.usage_snapshot_interval_s,
+                                 retention_months=config.usage_retention_months)
+    return UsageService(core=core, snapshots=snaps, ai=ai, directory=tdir,
+                        scheduler=scheduler, user_doors=user_doors(config),
+                        settle_minutes=config.accounting_settle_minutes,
+                        interval_s=config.usage_snapshot_interval_s)
+
+
+def build_local_app(config: Config, usage: UsageService, gate: AccountingGate) -> FastAPI:
+    """The LOCAL accounting listener (§3.3): accounting routes and nothing else
+    — no administrator routes, no UI, no docs. nginx never proxies to it, so
+    arriving here is what makes a caller local (D13). The secret still applies."""
+    local = FastAPI(title="admin_master_control accounting (local)", version=__version__,
+                    docs_url=None, redoc_url=None, openapi_url=None)
+    if gate.enabled:
+        local.include_router(build_accounting_router(config, usage, gate, listener="local"))
+    return local
 
 
 #: The built console UI, relative to the repository root. Vite writes it here.
@@ -288,7 +335,9 @@ def apply_bootstrap(config: Config, registry: AdministratorRegistry) -> list:
 
 def build_monitoring(config: Config,
                      registry: AdministratorRegistry | None = None,
-                     directory: DeploymentDirectory | None = None) -> FastAPI:
+                     directory: DeploymentDirectory | None = None,
+                     accounting_gate: AccountingGate | None = None,
+                     scheduler: StorageScheduler | None = None) -> FastAPI:
     """The unauthenticated monitoring listener. Loopback-only."""
     mon = FastAPI(title="admin_master_control monitoring", version=__version__)
     registry = registry if registry is not None else AdministratorRegistry()
@@ -360,11 +409,37 @@ def build_monitoring(config: Config,
                 problems.append(
                     "no system_owner in the directory — nobody can grant authority (§6.3)")
 
-        if problems:
-            return JSONResponse({"status": "not-ready", "problems": problems}, status_code=503)
-        return {"status": "ready"}
+        notes = []
+        gate = accounting_gate
+        if gate is not None:
+            problems.extend(gate.problems)
+            if not gate.enabled:
+                notes.append("accounting API off (AMC_ACCOUNTING_TOKENS unset)")
+            elif not gate.networks and not gate.allowlist_invalid:
+                # A fact, not a fault (D4, D13).
+                notes.append("accounting API answers local callers only (no allowlist)")
+        if scheduler is not None and scheduler.last_pass is not None:
+            import datetime as _dt
+            age = (_dt.datetime.now(_dt.timezone.utc) - scheduler.last_pass).total_seconds()
+            if age > 2 * max(60, scheduler.interval_s) + 300:
+                problems.append(f"no storage measurement for {int(age // 60)} minutes")
 
-    _fe_metrics.install(mon, "admin_master_control", [], {"version": __version__})
+        if problems:
+            return JSONResponse({"status": "not-ready", "problems": problems, "notes": notes},
+                                status_code=503)
+        return {"status": "ready", "notes": notes}
+
+    def usage_metrics(m):
+        if scheduler is not None:
+            m.counter("amc_storage_snapshot_failures_total",
+                      "Storage measurements that failed", scheduler.failures)
+            if scheduler.last_pass is not None:
+                m.gauge("amc_storage_snapshot_last_pass_timestamp_seconds",
+                        "When the last storage measurement pass finished",
+                        scheduler.last_pass.timestamp())
+
+    collectors = [usage_metrics] + ([accounting_gate.collect] if accounting_gate else [])
+    _fe_metrics.install(mon, "admin_master_control", collectors, {"version": __version__})
     return mon
 
 
@@ -384,12 +459,29 @@ def main() -> None:  # pragma: no cover - process entrypoint
     for subject, roles in summarise(registry):
         log.info("administrator %s: %s", subject, ", ".join(roles))
 
-    mon = build_monitoring(config, registry, app.state.directory)
+    usage: UsageService = app.state.usage
+    gate: AccountingGate = app.state.accounting_gate
+    mon = build_monitoring(config, registry, app.state.directory, gate, usage.scheduler)
     t = threading.Thread(
         target=lambda: uvicorn.run(mon, host=config.monitor_host, port=config.monitor_port,
                                    log_level="warning"),
         daemon=True)
     t.start()
     log.info("monitoring on %s:%d", config.monitor_host, config.monitor_port)
+
+    # Storage measurements run with or without the billing API: the dashboard
+    # reads them too (§6.1).
+    if usage.scheduler is not None:
+        usage.scheduler.start()
+    if config.accounting_local_port:
+        local = build_local_app(config, usage, gate)
+        lt = threading.Thread(
+            target=lambda: uvicorn.run(local, host=config.accounting_local_host,
+                                       port=config.accounting_local_port, log_level="warning"),
+            daemon=True)
+        lt.start()
+        log.info("accounting (local) on %s:%d — %s", config.accounting_local_host,
+                 config.accounting_local_port,
+                 "enabled" if gate.enabled else "off (no AMC_ACCOUNTING_TOKENS)")
 
     uvicorn.run(app, host=config.host, port=config.port)

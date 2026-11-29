@@ -195,6 +195,16 @@ def test_only_phase_one_routes_are_mounted():
         # which would collide with /tenants/{tenant_id} and be resolved by
         # declaration order.
         ("GET", "/v1/provisioning-jobs"),
+        # PLAN_usage_accounting_api.md §6: the usage dashboard. All GETs, all
+        # system_observer, all through the same UsageService as the billing API.
+        # The billing API itself (/v1/accounting/*) is NOT here: without an
+        # allowlist it is not mounted on this listener at all (§3.3).
+        ("GET", "/v1/usage"),
+        ("GET", "/v1/usage/health"),
+        ("GET", "/v1/usage/tenants/{tenant}"),
+        ("GET", "/v1/usage/tenants/{tenant}/storage/hourly"),
+        ("GET", "/v1/usage/export.csv"),
+        ("GET", "/v1/usage/tenants/{tenant}/export.csv"),
     }
 
 

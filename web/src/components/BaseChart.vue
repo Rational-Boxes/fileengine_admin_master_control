@@ -28,6 +28,8 @@ import { BarChart, LineChart, PieChart } from 'echarts/charts'
 import {
   GridComponent,
   LegendComponent,
+  MarkLineComponent,
+  MarkPointComponent,
   TitleComponent,
   TooltipComponent,
 } from 'echarts/components'
@@ -42,6 +44,9 @@ use([
   TooltipComponent,
   LegendComponent,
   TitleComponent,
+  // The usage dashboard's peak marker and members reference line.
+  MarkLineComponent,
+  MarkPointComponent,
 ])
 
 const props = withDefaults(

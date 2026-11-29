@@ -233,6 +233,64 @@ class Config:
     # needs a host of its own, it goes here.
     tenant_interfaces: str = field(default_factory=lambda: _env("AMC_TENANT_INTERFACES", "drive"))
 
+    # ── Usage accounting (PLAN_usage_accounting_api.md) ─────────────────────
+    #
+    # Bearer secrets for /v1/accounting/*, comma separated so one can be rotated
+    # while the other is live. EMPTY = the accounting API is off everywhere. The
+    # dashboard (/v1/usage/*) and the storage measurements do NOT depend on it.
+    accounting_tokens: str = field(default_factory=lambda: _env("AMC_ACCOUNTING_TOKENS", ""))
+    # OPTIONAL. Remote callers (through nginx, on the public listener) must come
+    # from one of these. Empty = local callers only (§3.3): the accounting routes
+    # are then not mounted on the public listener at all.
+    accounting_allowed_cidrs: str = field(default_factory=lambda: _env(
+        "AMC_ACCOUNTING_ALLOWED_CIDRS", ""))
+    # The nginx in front of the console. X-Forwarded-For is believed ONLY from
+    # these peers; from anyone else the socket peer is the client.
+    accounting_trusted_proxies: str = field(default_factory=lambda: _env(
+        "AMC_ACCOUNTING_TRUSTED_PROXIES", ""))
+    accounting_max_window_days: int = field(default_factory=lambda: _int(
+        "AMC_ACCOUNTING_MAX_WINDOW_DAYS", 93))
+    accounting_settle_minutes: int = field(default_factory=lambda: _int(
+        "AMC_ACCOUNTING_SETTLE_MINUTES", 15))
+    accounting_rate_per_minute: int = field(default_factory=lambda: _int(
+        "AMC_ACCOUNTING_RATE_PER_MINUTE", 60))
+    # The LOCAL accounting listener (§3.3): accounting routes only, never proxied
+    # by nginx. Loopback by default; the container binds 0.0.0.0 and publishes it
+    # on the host's 127.0.0.1 only. Port 0 disables it.
+    accounting_local_host: str = field(default_factory=lambda: _env(
+        "AMC_ACCOUNTING_LOCAL_HOST", "127.0.0.1"))
+    accounting_local_port: int = field(default_factory=lambda: _int(
+        "AMC_ACCOUNTING_LOCAL_PORT", 8106))
+    # Storage measurements: cadence and how long they are kept.
+    usage_snapshot_interval_s: int = field(default_factory=lambda: _int(
+        "AMC_ACCOUNTING_SNAPSHOT_INTERVAL_S", 3600))
+    usage_retention_months: int = field(default_factory=lambda: _int(
+        "AMC_USAGE_RETENTION_MONTHS", 25))
+    # The AI usage recorders' databases (llm_usage), read-only. Empty = that
+    # recorder is not configured, which coverage.recorders reports as missing.
+    # Host, port, user and password follow AMC_CORE_PG_* — same cluster.
+    csai_pg_database: str = field(default_factory=lambda: _env("AMC_CSAI_PG_DATABASE", ""))
+    discussion_pg_database: str = field(default_factory=lambda: _env(
+        "AMC_DISCUSSION_PG_DATABASE", ""))
+    # Where tenant membership groups live (ou=<tenant>,<this>,<base>) and the
+    # OU whose accounts are platform services, never people.
+    # The interfaces whose events count as a person using the product. Empty =
+    # accounting.USER_DOORS. Listing them replaces the default, so it changes
+    # method_version's meaning and is for a dev stack (adding `grpc`), not prod.
+    accounting_user_doors: str = field(default_factory=lambda: _env(
+        "AMC_ACCOUNTING_USER_DOORS", ""))
+    ldap_tenant_ou: str = field(default_factory=lambda: _env("AMC_LDAP_TENANT_OU", "ou=tenants"))
+    ldap_service_ou: str = field(default_factory=lambda: _env("AMC_LDAP_SERVICE_OU", "ou=services"))
+
+    def accounting_token_list(self) -> tuple[str, ...]:
+        return tuple(t.strip() for t in self.accounting_tokens.split(",") if t.strip())
+
+    def accounting_cidr_list(self) -> tuple[str, ...]:
+        return tuple(c.strip() for c in self.accounting_allowed_cidrs.split(",") if c.strip())
+
+    def accounting_proxy_list(self) -> tuple[str, ...]:
+        return tuple(c.strip() for c in self.accounting_trusted_proxies.split(",") if c.strip())
+
     def interface_list(self) -> tuple[str, ...]:
         from .tenants import interface_suffixes
 

@@ -288,3 +288,157 @@ export const redactions = {
     return r.data
   },
 }
+
+// ── usage (PLAN_usage_accounting_api.md §6) ────────────────────────────────
+//
+// The same figures the billing API returns, read with an administrator session.
+// The UI formats them and never recomputes one: a second implementation here is
+// how the dashboard and the invoice would come to disagree.
+
+export interface UsagePeriod {
+  from: string
+  to: string
+  tz: string
+}
+
+export interface StoragePeak {
+  value: number
+  at: string
+}
+
+export interface StorageClassBlock {
+  at_end: number | null
+  peak: StoragePeak | null
+  average: number | null
+  files_at_end: number | null
+  versions_at_end: number | null
+  of_deleted?: { at_end: number | null }
+}
+
+export interface StorageUsage {
+  unit: string
+  active: StorageClassBlock
+  deleted: StorageClassBlock
+  renditions: StorageClassBlock
+  total: { at_end: number | null; peak: StoragePeak | null; average: number | null }
+  coverage: {
+    expected_measurements: number
+    present: number
+    level_entering_window: boolean
+    window_seconds: number
+  }
+  series?: Array<{ day: string; active: number | null; deleted: number | null;
+                   renditions: number | null; total: number | null }>
+}
+
+export interface UsersUsage {
+  peak_daily_active?: { value: number; day: string | null }
+  distinct_active?: number
+  members_now?: number | null
+  excluded_actors?: { service: number; external_share: number }
+  unresolved_actors?: number
+  series?: Array<{ day: string; active: number }>
+  /** Present instead of the figures when the window predates the ledger. */
+  error?: string
+  earliest_from?: string
+}
+
+export interface TokenTotals {
+  calls: number
+  input_tokens: number
+  cached_input_tokens: number
+  output_tokens: number
+  unmetered_calls: number
+  unmetered_input_chars: number
+  unmetered_output_chars: number
+}
+
+export interface ModelUsage extends TokenTotals {
+  provider: string
+  model: string
+  hosting: string
+  cancelled: TokenTotals
+  by_feature: Record<string, TokenTotals & { cancelled_calls: number }>
+}
+
+export interface AiUsage {
+  by_model: ModelUsage[]
+  coverage: { recorders: string[]; missing: Record<string, string>; first_record?: string | null }
+  series?: Array<{ day: string; provider: string; model: string; calls: number;
+                   input_tokens: number; cached_input_tokens: number; output_tokens: number;
+                   cancelled_calls: number }>
+}
+
+export interface TenantUsage {
+  tenant: string
+  state: string
+  users: UsersUsage
+  storage: StorageUsage
+  ai: AiUsage
+  final?: boolean
+  window?: UsagePeriod
+  method_version?: string
+}
+
+export interface UsageOverview {
+  window: UsagePeriod
+  final: boolean
+  method_version: string
+  computed_at: string
+  tenants: TenantUsage[]
+  not_tenants: { platform: AiUsage; unattributed: AiUsage }
+}
+
+export interface UsageHealth {
+  ok: boolean
+  problems: Array<Record<string, any> & { kind: string }>
+  tenants: Array<{ tenant: string; measurements: number; expected: number;
+                   newest_measurement: string | null; ledger_floor: string | null }>
+}
+
+function usageParams(p: UsagePeriod, refresh = false) {
+  return { from: p.from, to: p.to, tz: p.tz, ...(refresh ? { refresh: '1' } : {}) }
+}
+
+/** Save a CSV the server produced. Fetched with the session header, so it cannot
+ *  be a plain link; the file's name is the server's. */
+async function downloadCsv(url: string, p: UsagePeriod) {
+  const r = await http.get<Blob>(url, { params: usageParams(p), responseType: 'blob' })
+  const cd = String(r.headers['content-disposition'] ?? '')
+  const name = /filename="([^"]+)"/.exec(cd)?.[1] ?? 'usage.csv'
+  const href = URL.createObjectURL(r.data)
+  const a = document.createElement('a')
+  a.href = href
+  a.download = name
+  a.click()
+  URL.revokeObjectURL(href)
+}
+
+export const usage = {
+  async overview(p: UsagePeriod, refresh = false) {
+    const r = await http.get<UsageOverview>('/v1/usage', { params: usageParams(p, refresh) })
+    return r.data
+  },
+  async health(p: UsagePeriod, refresh = false) {
+    const r = await http.get<UsageHealth>('/v1/usage/health', { params: usageParams(p, refresh) })
+    return r.data
+  },
+  async tenant(tenant: string, p: UsagePeriod, refresh = false) {
+    const r = await http.get<TenantUsage>(`/v1/usage/tenants/${encodeURIComponent(tenant)}`,
+                                          { params: usageParams(p, refresh) })
+    return r.data
+  },
+  async hourly(tenant: string, p: UsagePeriod) {
+    const r = await http.get<{ measurements: Array<{ at: string; active: number; deleted: number;
+                                                     renditions: number; total: number }> }>(
+      `/v1/usage/tenants/${encodeURIComponent(tenant)}/storage/hourly`,
+      { params: usageParams(p) })
+    return r.data.measurements
+  },
+  exportAll(p: UsagePeriod) {
+    return downloadCsv('/v1/usage/export.csv', p)
+  },
+  exportTenant(tenant: string, p: UsagePeriod) {
+    return downloadCsv(`/v1/usage/tenants/${encodeURIComponent(tenant)}/export.csv`, p)
+  },
+}
