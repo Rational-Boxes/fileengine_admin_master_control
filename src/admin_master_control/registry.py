@@ -94,6 +94,37 @@ STATE_TRANSITIONS = {(LIVE, SUSPENDED), (SUSPENDED, LIVE)}
 #: security rule that nobody checks is how two copies drift.
 ADMITS = LIVE
 
+# ── plan features ───────────────────────────────────────────────────────────
+#
+# A per-tenant switch for a group of features that belongs to a paid plan rather
+# than to the product. The first and so far only one is `aec`: the BCF issue hub
+# and BCF REST API, and 3D model comparison — the coordination workflow the
+# Project (AEC and engineering) plan is priced on. Viewing, markup and 2D (PDF)
+# comparison are NOT in it: a firm on the Team plan that receives a drawing must
+# never meet a paywall.
+#
+# The SERVICES enforce it, each reading this column (`public.tenants.features`)
+# itself, and only where the deployment turns enforcement on
+# (FILEENGINE_FEATURE_GATING) — the hosted service does, a self-hosted one by
+# default does not, because the features are part of the AGPL product and the
+# fence is a pricing line of the hosted service, not a property of the code.
+
+AEC = "aec"
+
+#: Every feature this console can switch, with the words an operator reads.
+#: An id here and the services' constant must match; the services' tests pin it.
+KNOWN_FEATURES = {
+    AEC: "AEC coordination (Project plan): the BCF issue hub and BCF REST API, "
+         "and 3D model comparison",
+}
+
+#: What every tenant held BEFORE the column existed. The column is added with an
+#: empty default, so a tenant created from now on starts on Team — but every
+#: tenant already in the registry had these features, and adding a column must not
+#: take them away from a customer in service. Applied ONCE, in the same
+#: transaction that adds the column; never again, so switching a tenant off sticks.
+FEATURES_BEFORE_GATING = (AEC,)
+
 
 class RegistryUnavailable(RuntimeError):
     """The registry could not be reached.
@@ -149,6 +180,12 @@ class Tenant:
     failed_step: str = ""
     failure_detail: str = ""
     retry_safe: bool = False
+    #: Plan features switched on for this tenant (see KNOWN_FEATURES).
+    features: tuple = ()
+
+    @property
+    def has_aec(self) -> bool:
+        return AEC in self.features
 
     @property
     def admits_logins(self) -> bool:
@@ -229,6 +266,10 @@ class Tenant:
             # True when this console has the creation details — most tenants predate
             # it and simply do not, which is not a gap.
             "requested_here": bool(self.requested_by),
+            # Sorted so the answer is stable; unknown ids are shown, not dropped —
+            # a value written by a newer console is still a fact about this tenant.
+            "features": sorted(self.features),
+            "aec": self.has_aec,
         }
         if self.dns:
             out["dns"] = self.dns
@@ -252,6 +293,7 @@ class TenantRegistry(Protocol):
                 initial_admin: str, requested_by: str,
                 display_name: str = "") -> Tenant: ...
     def set_display_name(self, tenant_id: str, name: str) -> Optional[Tenant]: ...
+    def set_feature(self, tenant_id: str, feature: str, enabled: bool) -> Optional[Tenant]: ...
     def record_dns(self, tenant_id: str, verdict: dict) -> Optional[Tenant]: ...
     def record_tls(self, tenant_id: str, verdict: dict) -> Optional[Tenant]: ...
     def record_override(self, tenant_id: str, by: str, reason: str) -> Optional[Tenant]: ...
@@ -305,6 +347,10 @@ _ADDED = (
     ("failed_step", "text NOT NULL DEFAULT ''"),
     ("failure_detail", "text NOT NULL DEFAULT ''"),
     ("retry_safe", "boolean NOT NULL DEFAULT false"),
+    # Plan features (KNOWN_FEATURES). Empty by default, so a NEW tenant — including
+    # one the core auto-registers — starts on the base plan. Existing rows are given
+    # FEATURES_BEFORE_GATING once, when this column is first added (ensure_schema).
+    ("features", "text[] NOT NULL DEFAULT '{}'::text[]"),
 )
 
 #: Any stable 64-bit number, the same in every process. Idempotent DDL is not
@@ -315,7 +361,7 @@ _DDL_LOCK = 0x7E9A_47C2
 _COLS = ("tenant_id, schema_name, state, display_name, created_at, state_since, "
          "state_by, state_note, base_domain, address, initial_admin, requested_by, "
          "dns, tls, override_by, override_reason, job_id, failed_step, "
-         "failure_detail, retry_safe")
+         "failure_detail, retry_safe, features")
 
 #: The gate, in SQL. Mirrored by Tenant.gate_cleared, and a test asserts they agree.
 _GATE = "(override_by <> '' OR (dns->>'ok') = 'true')"
@@ -337,6 +383,7 @@ def _row(r) -> Tenant:
         override_by=str(r[14] or ""), override_reason=str(r[15] or ""),
         job_id=str(r[16] or ""), failed_step=str(r[17] or ""),
         failure_detail=str(r[18] or ""), retry_safe=bool(r[19]),
+        features=tuple(r[20] or ()),
     )
 
 
@@ -371,9 +418,23 @@ class PostgresTenantRegistry:
                     log.error("public.tenants does not exist in the core database — "
                               "the core owns that table and has not created it here")
                     raise RegistryUnavailable("the core's tenant registry does not exist")
+                cur.execute("SELECT 1 FROM information_schema.columns "
+                            "WHERE table_schema = 'public' AND table_name = 'tenants' "
+                            "AND column_name = 'features'")
+                had_features = cur.fetchone() is not None
                 for name, decl in _ADDED:
                     cur.execute(f"ALTER TABLE public.tenants "
                                 f"ADD COLUMN IF NOT EXISTS {name} {decl}")
+                if not had_features:
+                    # ONCE: the tenants that exist now had every feature before the
+                    # gate did. Inside the advisory lock and the same transaction as
+                    # the ALTER, so a second console starting at the same moment sees
+                    # the column already present and does not run this again.
+                    cur.execute("UPDATE public.tenants SET features = %s",
+                                (list(FEATURES_BEFORE_GATING),))
+                    log.warning("plan features introduced: %d existing tenant(s) given %s, "
+                                "as they had before the gate", cur.rowcount,
+                                ", ".join(FEATURES_BEFORE_GATING))
             conn.commit()
         log.info("tenant registry ready (public.tenants, +%d console columns)", len(_ADDED))
 
@@ -427,6 +488,28 @@ class PostgresTenantRegistry:
                 cur.execute(f"UPDATE public.tenants SET display_name = %s, "
                             f"updated_at = now() WHERE tenant_id = %s RETURNING {_COLS}",
                             (name, tenant_id))
+                row = cur.fetchone()
+            conn.commit()
+        return _row(row) if row else None
+
+    def set_feature(self, tenant_id: str, feature: str, enabled: bool) -> Optional[Tenant]:
+        """Switch one plan feature on or off, leaving any others as they are.
+
+        ONE statement that edits the array in place, so two operators switching
+        DIFFERENT features at once cannot overwrite each other the way a
+        read-modify-write of the whole list would. Allowed in any state: a plan
+        change is a billing fact, not a lifecycle one.
+        """
+        with self._connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    f"UPDATE public.tenants SET features = CASE "
+                    f"WHEN %(on)s AND NOT (%(f)s = ANY(features)) "
+                    f"THEN array_append(features, %(f)s) "
+                    f"WHEN NOT %(on)s THEN array_remove(features, %(f)s) "
+                    f"ELSE features END, updated_at = now() "
+                    f"WHERE tenant_id = %(t)s RETURNING {_COLS}",
+                    {"on": bool(enabled), "f": feature, "t": tenant_id})
                 row = cur.fetchone()
             conn.commit()
         return _row(row) if row else None
@@ -643,6 +726,16 @@ class StaticTenantRegistry:
         if tenant_id not in self.rows:
             return None
         return self._replace(tenant_id, display_name=name)
+
+    def set_feature(self, tenant_id: str, feature: str, enabled: bool) -> Optional[Tenant]:
+        self._guard()
+        t = self.rows.get(tenant_id)
+        if t is None:
+            return None
+        have = [f for f in t.features if f != feature]
+        if enabled:
+            have.append(feature)
+        return self._replace(tenant_id, features=tuple(have))
 
     def _replace(self, tenant_id: str, **over) -> Optional[Tenant]:
         import dataclasses
