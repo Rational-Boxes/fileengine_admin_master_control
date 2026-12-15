@@ -156,3 +156,51 @@ describe('a failed provisioning run', () => {
     expect(w.find('[data-test="retry"]').exists()).toBe(false)
   })
 })
+
+describe('the plan (AEC fence)', () => {
+  const sel = 'select[aria-label="Plan"]'
+
+  it('shows Team or Project, as a control for system_tenants', async () => {
+    const w = await view(tenant({ aec: true, features: ['aec'] }))
+    expect((w.find(sel).element as HTMLSelectElement).value).toBe('true')
+    expect(w.find(sel).findAll('option').map((o) => o.text())).toEqual(['Team', 'Project (AEC)'])
+    expect(w.text()).toContain('AEC coordination on')
+  })
+
+  it('is plain text for an observer', async () => {
+    const w = await view(tenant({ aec: false, features: [] }), [SYSTEM_OBSERVER])
+    expect(w.find(sel).exists()).toBe(false)
+    expect(w.find('[data-test="plan"]').text()).toContain('Team')
+  })
+
+  it('choosing a plan does nothing until confirmed, then switches aec', async () => {
+    const set = vi.spyOn(tenants, 'setFeature').mockResolvedValue(
+      tenant({ aec: true, features: ['aec'] }))
+    const w = await view(tenant({ aec: false, features: [] }))
+    await w.find(sel).setValue('true')
+    expect(set).not.toHaveBeenCalled()
+    expect(w.find('[data-test="apply-plan"]').exists()).toBe(true)
+    await w.find('[data-test="apply-plan"]').trigger('click')
+    await flushPromises()
+    expect(set).toHaveBeenCalledWith('acme', 'aec', true)
+    expect(w.find('[data-test="apply-plan"]').exists()).toBe(false)
+    expect(w.text()).toContain('AEC coordination on')
+  })
+
+  it('moving a customer off Project warns what stops working', async () => {
+    const w = await view(tenant({ aec: true, features: ['aec'] }))
+    await w.find(sel).setValue('false')
+    expect(w.text()).toContain('BCF projects stop answering')
+    expect(w.text()).toContain('Nothing is deleted')
+  })
+
+  it('cancel leaves the plan as it was', async () => {
+    const set = vi.spyOn(tenants, 'setFeature')
+    const w = await view(tenant({ aec: true, features: ['aec'] }))
+    await w.find(sel).setValue('false')
+    await w.find('[data-test="cancel-plan"]').trigger('click')
+    expect(set).not.toHaveBeenCalled()
+    expect(w.find('[data-test="apply-plan"]').exists()).toBe(false)
+    expect((w.find(sel).element as HTMLSelectElement).value).toBe('true')
+  })
+})

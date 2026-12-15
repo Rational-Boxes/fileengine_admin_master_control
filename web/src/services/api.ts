@@ -158,6 +158,10 @@ export interface TenantView {
   override?: { by: string; reason: string }
   failure?: { step: string; detail: string; retry_safe: boolean }
   job_id?: string
+  /** Plan features switched on for this tenant, e.g. `['aec']`. */
+  features: string[]
+  /** The AEC coordination features (Project plan): BCF hub + API, 3D model diff. */
+  aec: boolean
 }
 
 export const tenants = {
@@ -183,6 +187,13 @@ export const tenants = {
   async setDisplayName(id: string, display_name: string) {
     const r = await http.put<TenantView>(
       `/v1/tenants/${encodeURIComponent(id)}/display-name`, { display_name })
+    return r.data
+  },
+  /** Switch one plan feature on or off. The services read it within a minute. */
+  async setFeature(id: string, feature: string, enabled: boolean) {
+    const r = await http.put<TenantView>(
+      `/v1/tenants/${encodeURIComponent(id)}/features/${encodeURIComponent(feature)}`,
+      { enabled })
     return r.data
   },
   /** Suspend (`suspended`) or resume (`live`). `confirm` is the tenant id typed,

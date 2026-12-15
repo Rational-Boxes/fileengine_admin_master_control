@@ -464,6 +464,9 @@ function stateClass(state: string) {
               <!-- The IDENTIFIER, always shown, even when a label exists: the label is
                    what a human recognises and the id is what every other system uses. -->
               <div class="muted small mono">{{ g.tenant.tenant_id }}</div>
+              <span class="pill plan" :class="g.tenant.aec ? 'ok' : ''" data-test="plan-pill">
+                {{ g.tenant.aec ? 'Project (AEC)' : 'Team' }}
+              </span>
               <div v-if="g.tenant.base_domain" class="muted small">
                 {{ g.tenant.base_domain }} → {{ g.tenant.address }}
               </div>
@@ -686,6 +689,11 @@ tr.iface td:first-child {
 .tree {
   color: var(--muted);
   margin-right: 0.4rem;
+}
+.pill.plan {
+  display: inline-block;
+  margin-top: 0.25rem;
+  font-size: 0.7rem;
 }
 .pill.role {
   margin-left: 0.5rem;

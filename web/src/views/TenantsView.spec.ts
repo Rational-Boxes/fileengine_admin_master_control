@@ -46,6 +46,8 @@ function row(over: Partial<TenantView> = {}): TenantView {
     hostnames: ['acme.example.com', 'acme-drive.example.com'],
     records: [],
     may_provision: true,
+    features: [],
+    aec: false,
   }
   // base_tenant_id follows the id unless a test says otherwise, so a row is
   // internally consistent without every caller restating it.

@@ -64,6 +64,7 @@ from .redactions import ErasureSource, register as redaction_register
 from .job_store import InMemoryJobStore, JobStore, StoreUnavailable
 from .registry import (
     CLAIMABLE,
+    KNOWN_FEATURES,
     LIVE,
     PROVISIONING,
     RegistryRefused,
@@ -140,6 +141,10 @@ class TenantRequestBody(BaseModel):
 
 class DisplayNameBody(BaseModel):
     display_name: str
+
+
+class FeatureBody(BaseModel):
+    enabled: bool
 
 
 class OverrideBody(BaseModel):
@@ -861,6 +866,39 @@ def build_router(config: Config, registry: AdministratorRegistry,
             raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                                 detail=str(e)) from e
         log.info("tenant %s display name set by %s", tenant_id, principal.subject)
+        return _with_records(t)
+
+    @r.get("/features")
+    def features(principal: Principal = Depends(require(SYSTEM_OBSERVER))):
+        """The plan features this console can switch, with their descriptions."""
+        return {"features": [{"id": k, "description": v}
+                             for k, v in KNOWN_FEATURES.items()]}
+
+    @r.put("/tenants/{tenant_id}/features/{feature}")
+    def set_feature(tenant_id: str, feature: str, body: FeatureBody,
+                    principal: Principal = Depends(require(SYSTEM_TENANTS))):
+        """Switch a plan feature on or off for one tenant.
+
+        The services read the same column, each with a short cache, so the change
+        takes effect within about a minute and needs no restart. Allowed in any
+        lifecycle state: which plan a tenant is on is a billing fact.
+        """
+        principal.authorising(SYSTEM_TENANTS)
+        if feature not in KNOWN_FEATURES:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST,
+                                detail=f"unknown feature {feature!r}; known: "
+                                       f"{', '.join(sorted(KNOWN_FEATURES))}")
+        _must_get(tenant_id)
+        try:
+            t = _registry.set_feature(tenant_id, feature, body.enabled)
+        except RegistryUnavailable as e:
+            raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                                detail=str(e)) from e
+        if t is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND,
+                                detail=f"{tenant_id} is not in the registry")
+        log.warning("tenant %s feature %s switched %s by %s", tenant_id, feature,
+                    "ON" if body.enabled else "OFF", principal.subject)
         return _with_records(t)
 
     @r.post("/tenants/{tenant_id}/state")

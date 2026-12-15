@@ -79,6 +79,31 @@ async function retry() {
   }
 }
 
+// ── plan (the AEC fence) ───────────────────────────────────────────────────
+//
+// Project = Team + the AEC coordination features. Like the status, choosing a
+// value opens a panel and never acts alone: switching a live customer off takes
+// the BCF hub and 3D comparison away from people mid-project.
+const mayChangePlan = computed(() => !!t.value && s.has(SYSTEM_TENANTS))
+const planPending = ref<boolean | null>(null)
+const planSaving = ref(false)
+const planChanging = computed(
+  () => !!t.value && planPending.value !== null && planPending.value !== t.value.aec)
+
+async function applyPlan() {
+  if (!t.value || !planChanging.value || planPending.value === null) return
+  planSaving.value = true
+  error.value = ''
+  try {
+    t.value = await tenants.setFeature(t.value.tenant_id, 'aec', planPending.value)
+    planPending.value = null
+  } catch (e) {
+    error.value = apiError(e)
+  } finally {
+    planSaving.value = false
+  }
+}
+
 onMounted(async () => {
   try {
     t.value = await tenants.get(String(route.params.id))
@@ -216,6 +241,49 @@ function copyZone() {
           </div>
         </section>
       </div>
+
+      <section class="card" data-test="plan">
+        <h2>Plan</h2>
+        <p class="row">
+          <select v-if="mayChangePlan" aria-label="Plan" data-test="plan-select"
+                  class="status-select" :disabled="planSaving"
+                  :value="String(planPending ?? t.aec)"
+                  @change="planPending = ($event.target as HTMLSelectElement).value === 'true'">
+            <option value="false">Team</option>
+            <option value="true">Project (AEC)</option>
+          </select>
+          <span v-else class="pill" :class="t.aec ? 'ok' : ''">{{ t.aec ? 'Project (AEC)' : 'Team' }}</span>
+          <span class="pill" :class="t.aec ? 'ok' : ''">
+            AEC coordination {{ t.aec ? 'on' : 'off' }}
+          </span>
+        </p>
+        <p class="muted small">
+          Project adds the AEC coordination features: the BCF issue hub and BCF REST
+          API (Revit, Navisworks, Solibri), and 3D model comparison. Viewing, markup
+          and PDF comparison are in every plan. The services enforce this only where the
+          deployment turns plan gating on (<span class="mono">FILEENGINE_FEATURE_GATING</span>).
+        </p>
+        <div v-if="planChanging" class="state-change" :class="{ danger: !planPending }">
+          <h3>Move {{ t.tenant_id }} to {{ planPending ? 'Project (AEC)' : 'Team' }}?</h3>
+          <p v-if="!planPending" class="small">
+            Within about a minute this tenant's BCF projects stop answering (the web app
+            and connected AEC tools alike) and 3D models can no longer be compared.
+            Nothing is deleted: BCF topics and computed comparisons stay, and come back
+            if the tenant moves to Project again.
+          </p>
+          <p v-else class="small">
+            The BCF issue hub and 3D model comparison become available within about a minute.
+          </p>
+          <div class="row">
+            <button class="btn" :class="{ danger: !planPending }" data-test="apply-plan"
+                    :disabled="planSaving" @click="applyPlan">
+              {{ planSaving ? 'Applying…' : 'Change plan' }}
+            </button>
+            <button class="btn secondary" data-test="cancel-plan" :disabled="planSaving"
+                    @click="planPending = null">Cancel</button>
+          </div>
+        </div>
+      </section>
 
       <section v-if="t.failure" class="card">
         <h2>Last failure</h2>
