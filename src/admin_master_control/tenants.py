@@ -116,6 +116,57 @@ RESERVED_IDS = frozenset({
 # to keep in step. See registry.py.
 
 
+# --- tenant names taken from a request ------------------------------------------
+#
+# A tenant name that arrives on a request -- a Host label (after the
+# ``<tenant>-<interface>`` hyphen split), an ``X-Tenant`` header, a tenant query
+# or body field -- names a tenant only if it FULLY matches ``[a-z0-9_]+``: the
+# console's tenant-id rule (admin_master_control ``TENANT_ID``), as
+# webdav_bridge's ``extractTenantFromHostname`` applies it. The name goes into an
+# LDAP DN, a schema name and the core, so anything else fails closed at the door
+# and is never passed through. A value that is only a case variant is
+# lower-cased first. ASCII only: ``str.lower`` folds some non-ASCII letters onto
+# ASCII ones (KELVIN SIGN U+212A becomes ``k``), which would turn a different
+# string into a valid tenant. ``fullmatch``, never ``match``: ``$`` also matches
+# just before a trailing newline.
+TENANT_NAME = re.compile(r"[a-z0-9_]+")
+
+
+def valid_tenant_name(value) -> str:
+    """``value`` lower-cased if it is a usable tenant name, else ``""``.
+
+    ``""`` means "no usable tenant"; each door keeps its own fail-closed answer
+    for it (no tenant / the default for a Host label, a 4xx for an explicit
+    header). None may fall back to the raw value."""
+    if not isinstance(value, str) or not value.isascii():
+        return ""
+    name = value.lower()
+    return name if TENANT_NAME.fullmatch(name) else ""
+
+
+#: A registry id from before the console validated ids: the core auto-registered
+#: any tenant it was asked about, so browsing to an interface host created rows
+#: such as ``filenginetest-drive`` -- rule-shaped segments joined by hyphens. They
+#: must stay readable (the console surfaces them as unreachable), so a LOOKUP of
+#: an existing row accepts that shape too. It never creates anything: ids for new
+#: tenants still go through ``validate_tenant_id``.
+LEGACY_REGISTRY_ID = re.compile(r"[a-z0-9_]+(?:-[a-z0-9_]+)+")
+
+
+def registry_lookup_id(value) -> str:
+    """A tenant id from a request path, as the key to look an existing row up by.
+
+    A tenant name (``valid_tenant_name``: lower-cased) or a legacy registry id
+    exactly as stored; ``""`` for anything else, which the caller answers as
+    "no such tenant" without asking the registry. Never the raw value."""
+    name = valid_tenant_name(value)
+    if name:
+        return name
+    if isinstance(value, str) and LEGACY_REGISTRY_ID.fullmatch(value):
+        return value
+    return ""
+
+
 class TenantError(ValueError):
     """A request the platform will not accept."""
 

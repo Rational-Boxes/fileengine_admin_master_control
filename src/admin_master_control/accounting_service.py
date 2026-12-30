@@ -28,6 +28,7 @@ from typing import Callable, Optional
 
 from . import accounting as acc
 from .accounting import UTC, Window
+from .tenants import registry_lookup_id
 from .accounting_store import (
     AiReader,
     CoreReader,
@@ -71,6 +72,11 @@ class UsageService:
                 for t in self.core.tenants()]
 
     def tenant(self, tenant_id: str) -> TenantRow:
+        # The id arrives on a request path: only a tenant name (or a legacy
+        # registry id) is looked up; anything else is unknown without a query.
+        tenant_id = registry_lookup_id(tenant_id)
+        if not tenant_id:
+            raise UnknownTenant(tenant_id)
         for t in self.core.tenants():
             if t.tenant_id == tenant_id:
                 return t

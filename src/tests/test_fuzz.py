@@ -344,6 +344,33 @@ def test_fuzz_schema_name_stays_inside_the_identifier_charset_and_length():
             assert out == "tenant_" + s, ctx
 
 
+def TENANT_NAME_ORACLE(v) -> bool:
+    """Decision 1, written independently of tenants.valid_tenant_name: a
+    non-empty ASCII string of [a-z0-9_] only (callers lower-case first)."""
+    return (isinstance(v, str) and len(v) > 0
+            and all(c in "abcdefghijklmnopqrstuvwxyz0123456789_" for c in v))
+
+
+def test_fuzz_registry_lookup_id_matches_the_oracle():
+    from admin_master_control.tenants import registry_lookup_id
+    r = F.rng("lookup_id")
+    alphabet = "abcXYZ019_-.,= +\\\x00\n\té\u212a\u0130аK*"
+    for i in range(N):
+        k = r.randrange(3)
+        v = ("".join(r.choice(alphabet) for _ in range(r.randint(0, 14))) if k == 0
+             else F.any_string(r) if k == 1
+             else r.choice([None, 1, b"acme", "ACME", "filenginetest-drive", "a--b",
+                            "-a", "a-", "acme\n", "x" * 5000]))
+        out = registry_lookup_id(v)
+        ctx = F.where("lookup_id", i, v)
+        if isinstance(v, str) and v.isascii() and TENANT_NAME_ORACLE(v.lower()):
+            assert out == v.lower(), ctx
+        elif (isinstance(v, str) and "-" in v and all(TENANT_NAME_ORACLE(p) for p in v.split("-"))):
+            assert out == v, ctx              # a legacy registry id, exactly as stored
+        else:
+            assert out == "", ctx
+
+
 # ── session tokens ──────────────────────────────────────────────────────────
 
 
