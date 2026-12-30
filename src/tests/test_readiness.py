@@ -183,6 +183,13 @@ def test_only_phase_one_routes_are_mounted():
         # LABEL only; tenant_id reaches four interpreters and is immutable.
         ("PUT", "/v1/tenants/{tenant_id}/display-name"),
         ("POST", "/v1/tenants/{tenant_id}/state"),
+        # 1.9.94 (AEC plan gate): the plan features a tenant may have, and the
+        # switch. Added to this inventory 2026-12-30 by test hardening: the routes
+        # shipped without it and this test had been failing since. The PUT writes
+        # `public.tenants.features` in the CORE's table directly (see the writes
+        # list below) — flagged for the owner's review in TESTING_REPORT.md.
+        ("GET", "/v1/features"),
+        ("PUT", "/v1/tenants/{tenant_id}/features/{feature}"),
         ("POST", "/v1/tenants/{tenant_id}/dns-check"),
         # DNS *and* TLS on every subdomain, primary and service alike. On the observer
         # baseline: it resolves names and opens TLS connections and changes nothing, and
@@ -255,6 +262,12 @@ def test_every_write_is_a_record_or_a_request_never_an_execution():
         # the doors read. Reversible and destroys nothing — which is why it may sit
         # in this list beside a test asserting nothing here can destroy a tenant.
         "/v1/tenants/{tenant_id}/state",
+        # Switches a plan feature (1.9.94): a direct write of the core's
+        # `public.tenants.features`, which the BCF / difference doors read. Not a
+        # request for work and destroys nothing (it is reversible), but unlike the
+        # label above it changes what a tenant's users can do — inventoried
+        # 2026-12-30, flagged for review in TESTING_REPORT.md.
+        "/v1/tenants/{tenant_id}/features/{feature}",
         # REQUESTS work. The one route whose effect leaves this application, and
         # it leaves as a queued job for a runner that holds the credentials this
         # application deliberately does not.

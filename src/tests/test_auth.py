@@ -608,12 +608,14 @@ def test_an_unreadable_directory_says_come_back_not_you_have_no_authority():
     # 503, not 403. The distinction is the whole point: 403 tells an
     # administrator they hold no authority, which sends them to the directory to
     # fix something that is not broken.
-    try:
+    # pytest.raises, not try/except: the bare `try` passed when login() did NOT
+    # raise at all (fixed 2026-12-30, TESTING_REPORT.md).
+    with pytest.raises(DirectoryUnavailable) as info:
         login(_cfg(), _Unreachable(), "james@rationalboxes.com", "pw")
-    except DirectoryUnavailable as e:
-        assert e.status_code == 503
-        assert "could not be searched" in e.reason
-        assert "no deployment role" not in e.reason
+    e = info.value
+    assert e.status_code == 503
+    assert "could not be searched" in e.reason
+    assert "no deployment role" not in e.reason
 
 
 def test_a_directory_that_answers_none_still_refuses_with_403():

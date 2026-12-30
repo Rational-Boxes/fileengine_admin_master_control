@@ -434,6 +434,15 @@ def pg():
 def test_live_adding_the_columns_is_idempotent(pg):
     pg.ensure_schema()
     pg.ensure_schema()
+    # It asserted nothing before 2026-12-30: "did not raise" passed even if
+    # ensure_schema() had silently become a no-op. The console's columns must exist.
+    with pg._connect() as conn, conn.cursor() as cur:
+        cur.execute("SELECT column_name FROM information_schema.columns "
+                    "WHERE table_schema = 'public' AND table_name = 'tenants'")
+        cols = {r[0] for r in cur.fetchall()}
+    from admin_master_control.registry import _ADDED
+    missing = {name for name, _ in _ADDED} - cols
+    assert not missing, f"ensure_schema() did not add {sorted(missing)}"
 
 
 @live

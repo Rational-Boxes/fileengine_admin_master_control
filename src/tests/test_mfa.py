@@ -107,12 +107,14 @@ def test_an_unreachable_store_says_so_rather_than_blaming_the_code():
     # Telling an administrator their code was wrong when the store was unreachable
     # sends them to re-scan a QR that is fine — the same distinction
     # DirectoryUnavailable exists for.
-    try:
+    # pytest.raises, not try/except: the bare `try` passed when next_step() did
+    # NOT raise at all (fixed 2026-12-30, TESTING_REPORT.md).
+    with pytest.raises(MfaUnavailable) as info:
         MfaGate(_cfg(), StaticFactors(unavailable=True)).next_step(WHO)
-    except MfaUnavailable as e:
-        assert e.status_code == 503
-        assert "could not be reached" in e.reason
-        assert "did not match" not in e.reason
+    e = info.value
+    assert e.status_code == 503
+    assert "could not be reached" in e.reason
+    assert "did not match" not in e.reason
 
 
 def test_unavailability_is_an_autherror_so_nothing_treats_it_as_a_pass():
