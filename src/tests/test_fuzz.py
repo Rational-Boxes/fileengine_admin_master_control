@@ -9,9 +9,10 @@ Each target asserts a PROPERTY against an independent oracle — "accepted exact
 when the documented rule says so", "never a 500", "every hostname resolves back to
 its tenant" — not merely that nothing threw.
 
-Known product bugs that the generators can reach are excluded from the oracle here
-by one named predicate each and PINNED in test_known_bugs.py as strict xfails, so
-this file stays green while those pins flip the day the bug is fixed.
+The product bugs these generators found (B1-B7 in TESTING_REPORT.md) were first
+excluded here by named predicates and pinned as strict xfails; they are fixed on
+fix/hardening-findings, the predicates are gone, and the oracles below now state
+the fixed behaviour for those inputs too.
 """
 from __future__ import annotations
 
@@ -36,32 +37,41 @@ N = F.iterations()
 ORACLE_ID = re.compile(r"[a-z][a-z0-9]{1,30}")
 
 
-def _unencodable_text_bug(*values) -> bool:
-    """A lone surrogate anywhere in a JSON body that the response ECHOES — a stored
-    display_name/initial_admin, a refused MFA method, FastAPI's 422 body (which
-    echoes the input) — is a 500: JSONResponse encodes UTF-8 strictly. Pinned in
-    test_known_bugs.py; such cases still must answer, just not with the strong
-    property."""
-    def has(v) -> bool:
-        if isinstance(v, str):
-            return any(0xD800 <= ord(ch) <= 0xDFFF for ch in v)
-        if isinstance(v, dict):
-            return any(has(k) or has(x) for k, x in v.items())
-        if isinstance(v, list):
-            return any(has(x) for x in v)
+def _has_surrogate(v) -> bool:
+    """A lone surrogate anywhere in a JSON value."""
+    if isinstance(v, str):
+        return any(0xD800 <= ord(ch) <= 0xDFFF for ch in v)
+    if isinstance(v, dict):
+        return any(_has_surrogate(k) or _has_surrogate(x) for k, x in v.items())
+    if isinstance(v, list):
+        return any(_has_surrogate(x) for x in v)
+    return False
+
+
+def _storable(v) -> bool:
+    """Free text the console stores: no NUL, no lone surrogate."""
+    return isinstance(v, str) and "\x00" not in v and not _has_surrogate(v)
+
+
+ORACLE_LABEL = re.compile(r"[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?")
+
+
+def _oracle_base_domain(v) -> bool:
+    if not isinstance(v, str) or not 0 < len(v) <= 253:
         return False
-    return any(has(v) for v in values)
+    labels = v.split(".")
+    return len(labels) >= 2 and all(ORACLE_LABEL.fullmatch(x) for x in labels)
 
 
-def _empty_bearer_bug(value) -> bool:
-    """`Bearer <whitespace only>` raises IndexError in principal_from_header —
-    pinned in test_known_bugs.py."""
-    return value.lower().startswith("bearer ") and not value[7:].strip()
-
-
-def _trailing_newline_bug(s) -> bool:
-    """`^...$` with re.match accepts `<valid>\\n` — pinned in test_known_bugs.py."""
-    return isinstance(s, str) and s.endswith("\n") and bool(ORACLE_ID.fullmatch(s[:-1]))
+def _oracle_address(v) -> bool:
+    import ipaddress
+    if not isinstance(v, str) or "%" in v:
+        return False
+    try:
+        ipaddress.ip_address(v)
+        return True
+    except ValueError:
+        return False
 
 
 def _tenant_id_candidates(r):
@@ -87,8 +97,6 @@ def test_fuzz_validate_tenant_id_matches_the_documented_rule():
     accepted = refused = 0
     for i in range(N):
         s = _tenant_id_candidates(r)
-        if _trailing_newline_bug(s):
-            continue
         ctx = F.where("tenant_id", i, s)
         want_ok = bool(ORACLE_ID.fullmatch(s)) and s not in T.RESERVED_IDS
         try:
@@ -117,8 +125,6 @@ def test_fuzz_allow_reserved_only_relaxes_reservation_never_the_shape():
     r = F.rng("tenant_id_reserved")
     for i in range(N):
         s = _tenant_id_candidates(r)
-        if _trailing_newline_bug(s):
-            continue
         ctx = F.where("tenant_id_reserved", i, s)
         try:
             T.validate_tenant_id(s, allow_reserved=True)
@@ -350,11 +356,6 @@ def _cfg():
     return c
 
 
-def _surrogate_bug(tok) -> bool:
-    """verify_token lets UnicodeEncodeError out — pinned in test_known_bugs.py."""
-    return isinstance(tok, str) and any(0xD800 <= ord(ch) <= 0xDFFF for ch in tok)
-
-
 def test_fuzz_verify_token_refuses_everything_it_did_not_mint():
     c = _cfg()
     r = F.rng("tokens")
@@ -393,8 +394,6 @@ def test_fuzz_verify_token_refuses_everything_it_did_not_mint():
                 jwt.encode(claims, c.jwt_secret, algorithm="HS512"),
                 jwt.encode(claims, None, algorithm="none"),
             ])
-        if _surrogate_bug(tok):
-            continue
         with pytest.raises(AuthError, match="token rejected"):
             verify_token(c, tok)
     # And the genuine one still verifies, so the loop is not "everything fails".
@@ -455,9 +454,6 @@ def test_fuzz_tenant_request_body():
             body["display_name"] = F.any_json_value(r)
         if r.random() < 0.05:
             body = r.choice([[], "x", None, F.nested(200), {"tenant_id": body["tenant_id"]}])
-        if _unencodable_text_bug(body) or (
-                isinstance(body, dict) and _trailing_newline_bug(body.get("tenant_id"))):
-            continue
         ctx = F.where("tenant_request", i, body)
         resp = _send(c, "POST", "/v1/tenants", body, h)
         assert resp.status_code in (201, 400, 409, 422), f"{ctx}: {resp.status_code} {resp.text[:300]}"
@@ -468,6 +464,9 @@ def test_fuzz_tenant_request_body():
             assert isinstance(tid, str) and ORACLE_ID.fullmatch(tid), f"{ctx}: bad id created"
             assert tid not in T.RESERVED_IDS, ctx
             assert got["tenant_id"] == tid, ctx
+            assert _oracle_base_domain(body["base_domain"]), f"{ctx}: bad base domain stored"
+            assert _oracle_address(body["address"]), f"{ctx}: bad address stored"
+            assert _storable(body["initial_admin"]), ctx
             assert all(T.base_tenant_id(x.split(".", 1)[0]) == tid for x in got["hostnames"]), ctx
             want_label = (body.get("display_name") or "").strip() if isinstance(
                 body.get("display_name"), str) else ""
@@ -501,17 +500,13 @@ def test_fuzz_display_name_put():
         else:
             value = F.any_string(r)
         body = {"display_name": value} if r.random() < 0.95 else r.choice([{}, [], None])
-        if _unencodable_text_bug(value):
-            continue
-        # A NUL byte is accepted by this in-memory registry; the Postgres one 500s
-        # in psycopg's dumper — pinned in test_known_bugs.py, not observable here.
         before = reg.get("acme").display_name
         ctx = F.where("display_name", i, body)
         resp = _send(c, "PUT", "/v1/tenants/acme/display-name", body, h)
         assert resp.status_code in (200, 400, 422), f"{ctx}: {resp.status_code} {resp.text[:200]}"
         if isinstance(body, dict) and isinstance(body.get("display_name"), str):
             stripped = body["display_name"].strip()
-            if len(stripped) <= 200:
+            if len(stripped) <= 200 and _storable(stripped):
                 assert resp.status_code == 200, ctx
                 assert reg.get("acme").display_name == stripped, ctx
                 assert resp.json()["display_name"] == (stripped or "acme"), ctx
@@ -547,8 +542,6 @@ def test_fuzz_mfa_verify_admits_only_the_right_code_for_the_right_challenge():
         tok = r.choice([challenge, challenge, session, challenge[:-2] + "xx", "", "a.b.c"]) \
             if r.random() < 0.85 else F.any_json_value(r)
         body = {"challenge_token": tok, "code": code, "method": method}
-        if _unencodable_text_bug(body):
-            continue
         ctx = F.where("mfa_verify", i, body)
         resp = _send(c, "POST", "/v1/auth/mfa/verify", body)
         assert resp.status_code in (200, 400, 401, 422), f"{ctx}: {resp.status_code} {resp.text[:200]}"
@@ -578,8 +571,6 @@ def test_fuzz_bearer_header_never_admits_and_never_500s():
                               h["Authorization"] + "x", h["Authorization"][:-1]])
         else:
             value = F.text(r, "abc .:=/+\t", 0, 60)
-        if _empty_bearer_bug(value):
-            continue
         ctx = F.where("bearer", i, value)
         try:
             resp = c.get("/v1/whoami", headers={"Authorization": value})

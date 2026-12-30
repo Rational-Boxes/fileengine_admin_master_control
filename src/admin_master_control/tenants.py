@@ -48,6 +48,7 @@ attached rather than a retry button.
 from __future__ import annotations
 
 import datetime as _dt
+import ipaddress
 import logging
 import re
 import socket
@@ -80,7 +81,11 @@ log = logging.getLogger("admin_master_control.tenants")
 # WebDAV host created a tenant out of the interface suffix. Reading those back does
 # NOT go through this function — an existing row must remain visible, and the console
 # surfaces it as unreachable rather than hiding it.
-TENANT_ID = re.compile(r"^[a-z][a-z0-9]{1,30}$")
+#
+# ALWAYS `fullmatch`. With `re.match`, `$` also matches just before a trailing
+# newline, so `acme\n` passed — and its schema name was `tenant_acme`, the SAME
+# schema as tenant `acme`, while its hostnames carried the newline into DNS.
+TENANT_ID = re.compile(r"[a-z][a-z0-9]{1,30}")
 
 RESERVED_IDS = frozenset({
     "login", "www", "api", "mcp", "admin", "docs", "cms", "dav", "drive",
@@ -140,14 +145,47 @@ def validate_tenant_id(tenant_id: str, *, allow_reserved: bool = False) -> str:
     """
     if not tenant_id:
         raise TenantError("a tenant id is required")
-    if not TENANT_ID.match(tenant_id):
+    if not TENANT_ID.fullmatch(tenant_id):
+        # No hyphen in the list: the doors split the leading label on '-', so a
+        # hyphen is exactly what this refuses.
         raise TenantError(
-            f"{tenant_id!r} is not a valid tenant id: lower-case letters, digits "
-            f"and hyphens, starting with a letter, 2-31 characters. It becomes a "
-            f"schema name, an LDAP OU, a hostname and a container label.")
+            f"{tenant_id!r} is not a valid tenant id: lower-case letters and digits "
+            f"only, starting with a letter, 2-31 characters. It becomes "
+            f"a schema name, an LDAP OU, a hostname and a container label.")
     if tenant_id in RESERVED_IDS and not allow_reserved:
         raise TenantError(f"{tenant_id!r} is reserved by the platform")
     return tenant_id
+
+
+#: One DNS label: letters, digits and inner hyphens, 1-63 characters.
+_LABEL = r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+#: A base domain: at least two labels, no trailing dot, at most 253 characters.
+BASE_DOMAIN = re.compile(rf"(?=.{{1,253}}\Z){_LABEL}(?:\.{_LABEL})+")
+
+
+def validate_base_domain(base_domain: str) -> str:
+    """The suffix of every hostname, DNS record and the runner's extra-vars, so a
+    hostname and nothing else: no whitespace, newline, path or empty label."""
+    if not base_domain:
+        raise TenantError("a base domain is required")
+    if not BASE_DOMAIN.fullmatch(base_domain):
+        raise TenantError(f"{base_domain!r} is not a valid base domain: dot-separated "
+                          f"labels of letters, digits and inner hyphens")
+    return base_domain
+
+
+def validate_address(address: str) -> str:
+    """The A/AAAA value: an IPv4 or IPv6 address, exactly as written."""
+    if not address:
+        raise TenantError("the address the hostnames must point at is required")
+    try:
+        # A scoped IPv6 (`fe80::1%eth0`) parses, but a zone id means nothing in DNS.
+        if "%" in address:
+            raise ValueError(address)
+        ipaddress.ip_address(address)
+    except ValueError:
+        raise TenantError(f"{address!r} is not an IP address") from None
+    return address
 
 
 #: The interfaces a tenant is served on, as hostname suffixes. `""` is the tenant's

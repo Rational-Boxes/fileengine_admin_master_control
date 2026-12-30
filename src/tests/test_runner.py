@@ -185,12 +185,24 @@ def test_a_playbook_outside_the_allow_list_never_runs(tmp_path):
     assert _job(jobs, job_id)["state"] == "failed"
 
 
-@pytest.mark.parametrize("admin", ["", "not-an-address", "a@b.c; rm -rf /"])
+@pytest.mark.parametrize("admin", ["", "not-an-address", "a@b.c; rm -rf /",
+                                   "james@rationalboxes.com\n"])
 def test_a_malformed_administrator_never_runs(tmp_path, admin):
     cfg, jobs, reg, _ = _setup(tmp_path, admin=admin)
     ex = _Exec()
     r.process_one(cfg, jobs, reg, ex)
     assert ex.calls == []
+
+
+def test_the_runner_re_check_refuses_a_tenant_id_with_a_trailing_newline():
+    """B1 at the runner: its own re-validation must not accept `acme\n` either
+    (re.match with `$` matched before the newline)."""
+    job = {"playbook": "playbooks/tenant.yml", "tenant_id": "acme\n",
+           "extra_vars": {"tenant_id": "acme\n", "tenant_admin": "james@rationalboxes.com"}}
+    with pytest.raises(r.JobRefused):
+        r.play_vars(job)
+    job["tenant_id"] = job["extra_vars"]["tenant_id"] = "acme"
+    assert r.play_vars(job)["tenant"] == "acme"
 
 
 def test_a_stale_job_is_closed_without_touching_the_registry(tmp_path):

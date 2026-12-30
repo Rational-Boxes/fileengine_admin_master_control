@@ -492,6 +492,10 @@ def verify_token(config: Config, token: str) -> Principal:
         )
     except jwt.PyJWTError as e:
         raise AuthError(f"token rejected: {e}") from e
+    except UnicodeEncodeError as e:
+        # PyJWT encodes the token to UTF-8 first; a lone surrogate is not a token
+        # this console minted, so it is a refusal like any other, not a crash.
+        raise AuthError("token rejected: not encodable") from e
 
     roles = effective_roles(claims.get("roles") or [])
     return Principal(
@@ -555,7 +559,11 @@ def principal_from_header(config: Config, authorization: Optional[str]) -> Princ
     """Verify the bearer and enforce the tier's non-negotiables."""
     if not authorization or not authorization.lower().startswith("bearer "):
         raise AuthError("no bearer token")
-    raw = authorization.split(None, 1)[1].strip()
+    parts = authorization.split(None, 1)
+    raw = parts[1].strip() if len(parts) == 2 else ""
+    if not raw:
+        # `Bearer ` with nothing after it: an IndexError (500) before this check.
+        raise AuthError("no bearer token")
     principal = replace(verify_token(config, raw), token=raw)
 
     if config.require_mfa and not principal.has_second_factor:

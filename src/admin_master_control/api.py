@@ -84,6 +84,8 @@ from .tenants import (
     hostnames_for,
     provisioning_job,
     records_for,
+    validate_address,
+    validate_base_domain,
     validate_tenant_id,
 )
 from .incidents import (
@@ -183,6 +185,20 @@ class TransitionRequest(BaseModel):
     reason: str = ""
     counterparty: str = ""
     evidence: str = ""
+
+
+def _storable_text(value: str, what: str) -> str:
+    """Free text that is stored and echoed back: refuse what neither Postgres nor a
+    JSON response can carry. A NUL is refused by psycopg's text dumper (DataError,
+    a 500), and a lone surrogate (a `\\ud800` JSON escape) cannot be encoded as
+    UTF-8, so the response that echoes it — and every later list — was a 500."""
+    if "\x00" in value:
+        raise TenantError(f"{what} may not contain a NUL character")
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        raise TenantError(f"{what} is not valid Unicode text") from None
+    return value
 
 
 def build_router(config: Config, registry: AdministratorRegistry,
@@ -779,10 +795,10 @@ def build_router(config: Config, registry: AdministratorRegistry,
         principal.authorising(SYSTEM_TENANTS)
         try:
             tenant_id = validate_tenant_id(body.tenant_id)
-            if not body.base_domain:
-                raise TenantError("a base domain is required")
-            if not body.address:
-                raise TenantError("the address the hostnames must point at is required")
+            validate_base_domain(body.base_domain)
+            validate_address(body.address)
+            _storable_text(body.initial_admin, "the first administrator")
+            _storable_text(body.display_name, "the display name")
             if not body.initial_admin:
                 # A tenant with no administrator is a tenant nobody can manage, and
                 # the platform's own tenant.yml takes one for the same reason.
@@ -860,6 +876,10 @@ def build_router(config: Config, registry: AdministratorRegistry,
         if len(name) > 200:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST,
                                 detail="that name is too long (200 characters)")
+        try:
+            _storable_text(name, "the display name")
+        except TenantError as e:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e)) from e
         try:
             t = _registry.set_display_name(tenant_id, name)
         except RegistryUnavailable as e:

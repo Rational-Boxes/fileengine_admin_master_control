@@ -300,7 +300,10 @@ class MfaGate:
         if m not in self.methods():
             # An allowlist, so a method this tier has deliberately excluded
             # cannot be reached by naming it. `email` is the one that matters.
-            raise AuthError(f"{m or 'that'} is not a permitted second factor at this tier",
+            # Echoed only when printable: a lone surrogate in the 400 detail made
+            # this unauthenticated endpoint a 500 (JSON encodes UTF-8 strictly).
+            shown = (m if m.isprintable() else repr(m)) if m else "that"
+            raise AuthError(f"{shown} is not a permitted second factor at this tier",
                             status_code=status.HTTP_400_BAD_REQUEST)
         if not code:
             raise AuthError("no code supplied", status_code=status.HTTP_400_BAD_REQUEST)
