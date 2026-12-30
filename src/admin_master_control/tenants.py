@@ -48,6 +48,7 @@ attached rather than a retry button.
 from __future__ import annotations
 
 import datetime as _dt
+import ipaddress
 import logging
 import re
 import socket
@@ -80,7 +81,11 @@ log = logging.getLogger("admin_master_control.tenants")
 # WebDAV host created a tenant out of the interface suffix. Reading those back does
 # NOT go through this function — an existing row must remain visible, and the console
 # surfaces it as unreachable rather than hiding it.
-TENANT_ID = re.compile(r"^[a-z][a-z0-9]{1,30}$")
+#
+# ALWAYS `fullmatch`. With `re.match`, `$` also matches just before a trailing
+# newline, so `acme\n` passed — and its schema name was `tenant_acme`, the SAME
+# schema as tenant `acme`, while its hostnames carried the newline into DNS.
+TENANT_ID = re.compile(r"[a-z][a-z0-9]{1,30}")
 
 RESERVED_IDS = frozenset({
     "login", "www", "api", "mcp", "admin", "docs", "cms", "dav", "drive",
@@ -109,6 +114,57 @@ RESERVED_IDS = frozenset({
 # "the DNS check passed or somebody overrode it", and the registry evaluates that as
 # a predicate inside the same UPDATE that claims the request — so there is nothing
 # to keep in step. See registry.py.
+
+
+# --- tenant names taken from a request ------------------------------------------
+#
+# A tenant name that arrives on a request -- a Host label (after the
+# ``<tenant>-<interface>`` hyphen split), an ``X-Tenant`` header, a tenant query
+# or body field -- names a tenant only if it FULLY matches ``[a-z0-9_]+``: the
+# console's tenant-id rule (admin_master_control ``TENANT_ID``), as
+# webdav_bridge's ``extractTenantFromHostname`` applies it. The name goes into an
+# LDAP DN, a schema name and the core, so anything else fails closed at the door
+# and is never passed through. A value that is only a case variant is
+# lower-cased first. ASCII only: ``str.lower`` folds some non-ASCII letters onto
+# ASCII ones (KELVIN SIGN U+212A becomes ``k``), which would turn a different
+# string into a valid tenant. ``fullmatch``, never ``match``: ``$`` also matches
+# just before a trailing newline.
+TENANT_NAME = re.compile(r"[a-z0-9_]+")
+
+
+def valid_tenant_name(value) -> str:
+    """``value`` lower-cased if it is a usable tenant name, else ``""``.
+
+    ``""`` means "no usable tenant"; each door keeps its own fail-closed answer
+    for it (no tenant / the default for a Host label, a 4xx for an explicit
+    header). None may fall back to the raw value."""
+    if not isinstance(value, str) or not value.isascii():
+        return ""
+    name = value.lower()
+    return name if TENANT_NAME.fullmatch(name) else ""
+
+
+#: A registry id from before the console validated ids: the core auto-registered
+#: any tenant it was asked about, so browsing to an interface host created rows
+#: such as ``filenginetest-drive`` -- rule-shaped segments joined by hyphens. They
+#: must stay readable (the console surfaces them as unreachable), so a LOOKUP of
+#: an existing row accepts that shape too. It never creates anything: ids for new
+#: tenants still go through ``validate_tenant_id``.
+LEGACY_REGISTRY_ID = re.compile(r"[a-z0-9_]+(?:-[a-z0-9_]+)+")
+
+
+def registry_lookup_id(value) -> str:
+    """A tenant id from a request path, as the key to look an existing row up by.
+
+    A tenant name (``valid_tenant_name``: lower-cased) or a legacy registry id
+    exactly as stored; ``""`` for anything else, which the caller answers as
+    "no such tenant" without asking the registry. Never the raw value."""
+    name = valid_tenant_name(value)
+    if name:
+        return name
+    if isinstance(value, str) and LEGACY_REGISTRY_ID.fullmatch(value):
+        return value
+    return ""
 
 
 class TenantError(ValueError):
@@ -140,14 +196,47 @@ def validate_tenant_id(tenant_id: str, *, allow_reserved: bool = False) -> str:
     """
     if not tenant_id:
         raise TenantError("a tenant id is required")
-    if not TENANT_ID.match(tenant_id):
+    if not TENANT_ID.fullmatch(tenant_id):
+        # No hyphen in the list: the doors split the leading label on '-', so a
+        # hyphen is exactly what this refuses.
         raise TenantError(
-            f"{tenant_id!r} is not a valid tenant id: lower-case letters, digits "
-            f"and hyphens, starting with a letter, 2-31 characters. It becomes a "
-            f"schema name, an LDAP OU, a hostname and a container label.")
+            f"{tenant_id!r} is not a valid tenant id: lower-case letters and digits "
+            f"only, starting with a letter, 2-31 characters. It becomes "
+            f"a schema name, an LDAP OU, a hostname and a container label.")
     if tenant_id in RESERVED_IDS and not allow_reserved:
         raise TenantError(f"{tenant_id!r} is reserved by the platform")
     return tenant_id
+
+
+#: One DNS label: letters, digits and inner hyphens, 1-63 characters.
+_LABEL = r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+#: A base domain: at least two labels, no trailing dot, at most 253 characters.
+BASE_DOMAIN = re.compile(rf"(?=.{{1,253}}\Z){_LABEL}(?:\.{_LABEL})+")
+
+
+def validate_base_domain(base_domain: str) -> str:
+    """The suffix of every hostname, DNS record and the runner's extra-vars, so a
+    hostname and nothing else: no whitespace, newline, path or empty label."""
+    if not base_domain:
+        raise TenantError("a base domain is required")
+    if not BASE_DOMAIN.fullmatch(base_domain):
+        raise TenantError(f"{base_domain!r} is not a valid base domain: dot-separated "
+                          f"labels of letters, digits and inner hyphens")
+    return base_domain
+
+
+def validate_address(address: str) -> str:
+    """The A/AAAA value: an IPv4 or IPv6 address, exactly as written."""
+    if not address:
+        raise TenantError("the address the hostnames must point at is required")
+    try:
+        # A scoped IPv6 (`fe80::1%eth0`) parses, but a zone id means nothing in DNS.
+        if "%" in address:
+            raise ValueError(address)
+        ipaddress.ip_address(address)
+    except ValueError:
+        raise TenantError(f"{address!r} is not an IP address") from None
+    return address
 
 
 #: The interfaces a tenant is served on, as hostname suffixes. `""` is the tenant's

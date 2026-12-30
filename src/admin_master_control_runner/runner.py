@@ -68,7 +68,7 @@ log = logging.getLogger("admin_master_control_runner")
 #: The only plays a job may name. Adding one is a code change, reviewed here.
 ALLOWED_PLAYBOOKS = frozenset({"playbooks/tenant.yml"})
 
-_EMAIL = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+_EMAIL = re.compile(r"[^@\s]+@[^@\s]+\.[^@\s]+")     # fullmatch: `$` admits a trailing "\n"
 _DETAIL_MAX = 600
 
 
@@ -126,7 +126,7 @@ def play_vars(job: dict, display_name: str = "") -> dict:
     except TenantError as e:
         raise JobRefused(str(e)) from e
     admin = str(ev.get("tenant_admin") or "")
-    if not _EMAIL.match(admin):
+    if not _EMAIL.fullmatch(admin):
         raise JobRefused(f"the initial administrator {admin!r} is not an email address")
     out = {"tenant": tenant_id, "tenant_admin_email": admin}
     if display_name:

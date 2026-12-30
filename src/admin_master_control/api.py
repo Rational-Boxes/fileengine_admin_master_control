@@ -84,6 +84,9 @@ from .tenants import (
     hostnames_for,
     provisioning_job,
     records_for,
+    validate_address,
+    validate_base_domain,
+    registry_lookup_id,
     validate_tenant_id,
 )
 from .incidents import (
@@ -183,6 +186,20 @@ class TransitionRequest(BaseModel):
     reason: str = ""
     counterparty: str = ""
     evidence: str = ""
+
+
+def _storable_text(value: str, what: str) -> str:
+    """Free text that is stored and echoed back: refuse what neither Postgres nor a
+    JSON response can carry. A NUL is refused by psycopg's text dumper (DataError,
+    a 500), and a lone surrogate (a `\\ud800` JSON escape) cannot be encoded as
+    UTF-8, so the response that echoes it — and every later list — was a 500."""
+    if "\x00" in value:
+        raise TenantError(f"{what} may not contain a NUL character")
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        raise TenantError(f"{what} is not valid Unicode text") from None
+    return value
 
 
 def build_router(config: Config, registry: AdministratorRegistry,
@@ -753,6 +770,16 @@ def build_router(config: Config, registry: AdministratorRegistry,
         out["records"] = _records_of(t)
         return out
 
+    def _tenant_key(tenant_id: str) -> str:
+        """The path's tenant id under the tenant-name rule (a case variant
+        lower-cased; a legacy registry id exactly as stored), or 404 without
+        asking the registry. Called first in every ``/tenants/{tenant_id}`` handler,
+        after authentication, so the raw value is never used past this point."""
+        key = registry_lookup_id(tenant_id)
+        if not key:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="not found")
+        return key
+
     def _must_get(tenant_id: str):
         try:
             t = _registry.get(tenant_id)
@@ -779,10 +806,10 @@ def build_router(config: Config, registry: AdministratorRegistry,
         principal.authorising(SYSTEM_TENANTS)
         try:
             tenant_id = validate_tenant_id(body.tenant_id)
-            if not body.base_domain:
-                raise TenantError("a base domain is required")
-            if not body.address:
-                raise TenantError("the address the hostnames must point at is required")
+            validate_base_domain(body.base_domain)
+            validate_address(body.address)
+            _storable_text(body.initial_admin, "the first administrator")
+            _storable_text(body.display_name, "the display name")
             if not body.initial_admin:
                 # A tenant with no administrator is a tenant nobody can manage, and
                 # the platform's own tenant.yml takes one for the same reason.
@@ -842,6 +869,7 @@ def build_router(config: Config, registry: AdministratorRegistry,
     @r.get("/tenants/{tenant_id}")
     def get_tenant(tenant_id: str,
                    principal: Principal = Depends(require(SYSTEM_OBSERVER))):
+        tenant_id = _tenant_key(tenant_id)
         return _with_records(_must_get(tenant_id))
 
     @r.put("/tenants/{tenant_id}/display-name")
@@ -854,12 +882,17 @@ def build_router(config: Config, registry: AdministratorRegistry,
         an organisation renaming itself must not move its data. Allowed in any
         lifecycle state, including decommissioned, so a billing history stays readable.
         """
+        tenant_id = _tenant_key(tenant_id)
         principal.authorising(SYSTEM_TENANTS)
         _must_get(tenant_id)
         name = body.display_name.strip()
         if len(name) > 200:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST,
                                 detail="that name is too long (200 characters)")
+        try:
+            _storable_text(name, "the display name")
+        except TenantError as e:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e)) from e
         try:
             t = _registry.set_display_name(tenant_id, name)
         except RegistryUnavailable as e:
@@ -883,6 +916,7 @@ def build_router(config: Config, registry: AdministratorRegistry,
         takes effect within about a minute and needs no restart. Allowed in any
         lifecycle state: which plan a tenant is on is a billing fact.
         """
+        tenant_id = _tenant_key(tenant_id)
         principal.authorising(SYSTEM_TENANTS)
         if feature not in KNOWN_FEATURES:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST,
@@ -911,6 +945,7 @@ def build_router(config: Config, registry: AdministratorRegistry,
         state refuses the tenant once its short cache expires. Nothing is destroyed.
         Only live <-> suspended moves here; anything else is 409.
         """
+        tenant_id = _tenant_key(tenant_id)
         principal.authorising(SYSTEM_TENANTS)
         to = body.state.strip().lower()
         if to not in {b for _, b in STATE_TRANSITIONS}:
@@ -956,6 +991,7 @@ def build_router(config: Config, registry: AdministratorRegistry,
         that gets pressed repeatedly while waiting for propagation. `verify` below does
         this and the certificates together.
         """
+        tenant_id = _tenant_key(tenant_id)
         t = _must_get(tenant_id)
         _needs_hostnames(t)
         dns = _run_dns(t)
@@ -993,6 +1029,7 @@ def build_router(config: Config, registry: AdministratorRegistry,
         before provisioning, so requiring one would make the gate unpassable; `absent` is
         the expected answer for a tenant being created and is not reported as a fault.
         """
+        tenant_id = _tenant_key(tenant_id)
         t = _must_get(tenant_id)
         _needs_hostnames(t)
         hosts = _hostnames_of(t)
@@ -1021,6 +1058,7 @@ def build_router(config: Config, registry: AdministratorRegistry,
         exhaust certificate issuance for every tenant on the domain, which is why it
         takes a reason and keeps a name attached rather than being a retry button.
         """
+        tenant_id = _tenant_key(tenant_id)
         authorised_as = principal.authorising(SYSTEM_TENANTS)
         t = _must_get(tenant_id)
         reason = body.reason.strip()
@@ -1052,6 +1090,7 @@ def build_router(config: Config, registry: AdministratorRegistry,
         request is not, so the work is a job with state, and the runner — which holds
         the credentials this application deliberately does not — claims it.
         """
+        tenant_id = _tenant_key(tenant_id)
         authorised_as = principal.authorising(SYSTEM_TENANTS)
         before = _must_get(tenant_id)          # 404 before anything else
 
@@ -1139,6 +1178,7 @@ def build_router(config: Config, registry: AdministratorRegistry,
     def dns_records(tenant_id: str,
                     principal: Principal = Depends(require(SYSTEM_OBSERVER))):
         """The records to create, on their own, for pasting into a zone."""
+        tenant_id = _tenant_key(tenant_id)
         t = _must_get(tenant_id)
         return {"tenant_id": tenant_id, "records": _records_of(t)}
 

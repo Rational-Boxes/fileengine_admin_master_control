@@ -128,7 +128,7 @@ default seed: green.
 | `POST /v1/auth/mfa/verify` | a session ONLY for the right code + `totp` + the verify challenge; never 500 | near-miss codes (±1 digit, padding, fullwidth digits, `4.2e5`), `email`/`recovery`/`sms`, the session token as a challenge, truncated/garbage challenges | pass (B5 class excluded, pinned) |
 | `Authorization` header | only 401/403, never admits, real header still 200 | empty, `Bearer` alone, Basic, 8000 chars, tampered real token | pass (B6 class excluded, pinned) |
 
-## Product bugs found (pinned in `src/tests/test_known_bugs.py`, all `xfail(strict=True)`)
+## Product bugs found (were pinned in `src/tests/test_known_bugs.py` as `xfail(strict=True)`; all fixed, see Resolved)
 
 | # | Bug | Severity |
 |---|---|---|
@@ -154,3 +154,100 @@ default seed: green.
   behaviour should be confirmed against a live core table.
 - Review the feature-switch PUT's place in the "every write is a record or a request"
   inventory (S4).
+
+## Resolved (fix/hardening-findings)
+
+2026-12-30. Every B1-B7 pin in `src/tests/test_known_bugs.py` is now an ordinary
+passing regression test (no xfail is left in the repo), and the fuzz file's
+bug-exclusion predicates (`_trailing_newline_bug`, `_unencodable_text_bug`,
+`_empty_bearer_bug`, `_surrogate_bug`) are deleted: the oracles now assert the fixed
+behaviour for those inputs (a 201 needs a hostname base domain, an IP address and
+storable text; a display name with NUL or a lone surrogate is a 400).
+
+| id | fix |
+|---|---|
+| B1 | `tenants.py`: `TENANT_ID` has no anchors and is applied with `fullmatch` (the runner's re-check calls the same function). `runner.py`: the `_EMAIL` re-check is `fullmatch` too (it had the same `$` bug). New `test_runner.py` cases: `acme\n` and `…@…\n` never run. |
+| B2 | `tenants.py`: refusal reads "lower-case letters and digits only, starting with a letter, 2-31 characters" (no hyphen). |
+| B3 | `tenants.py`: new `validate_base_domain` (dot-separated RFC 1123 labels, at least two, <=253, no trailing dot) and `validate_address` (`ipaddress.ip_address`, exactly as written, no `%zone`); `api.py` `POST /v1/tenants` calls both. Existing rows are NOT re-validated (records_for unchanged), so legacy tenants still list. |
+| B4 | `api.py`: `_storable_text` refuses NUL in `display_name` (both routes) and `initial_admin` with a 400. Confirmed against a real Postgres `public.tenants` (throwaway clone): 400, not a DataError 500. |
+| B5 | `api.py` `_storable_text` refuses lone surrogates (400); `mfa.py` echoes the method only when printable (else `repr`); `app.py` installs a `RequestValidationError` handler (both listeners) returning the same `{"detail": [...]}` 422 with type/loc/msg and a repr-truncated `ctx`, never the `input`. |
+| B6 | `auth.py` `principal_from_header`: `Bearer` with nothing after it is `AuthError("no bearer token")` (401). |
+| B7 | `auth.py` `verify_token`: `UnicodeEncodeError` is `AuthError("token rejected: not encodable")`. |
+
+Mutants added for the fixes: M22-M31 (`run_mutations.py`); M01/M02 updated to the
+anchor-free pattern. **34/34 killed** (W03 by timeout, as before).
+
+Also checked at the HTTP boundary: NaN/Infinity literals and a 100k-deep JSON body
+answer 422/400, never 500.
+
+### Test counts after
+
+| | passed | failed | skipped |
+|---|---|---|---|
+| Python, offline | 469 | 0 | 15 |
+| Python, live (core PG clone + throwaway job DB, `PYTHONPATH=../audit_service/src`) | 483 | 0 | 1 (`AMC_LIVE_DNS`, real DNS, not run) |
+| Web (vitest) | 105 | 0 | 0 |
+| Fuzz, `FUZZ_ITERATIONS=1000`, seeds 20261230 / 1 / 7 / 99 | 16 each | 0 | 0 |
+
+Live runs: the registry tests ran against a THROWAWAY database holding a copy of the
+dev `fileengine.public.tenants` (the fixture deletes `zztest-%`, and the dev table
+holds a `zztest-core` row this suite did not create, so it was not pointed at the
+real table); the job-store tests against a throwaway empty database. Both databases
+were dropped afterwards. Note for whoever runs them next: do NOT `source .env` in the
+shell first — `AMC_PG_*`/`AMC_CORE_PG_*` then reach `build_app` in the offline tests
+and they talk to the real dev databases (one FK failure was seen that way; nothing
+was written).
+
+### Deploy notes
+
+- `POST /v1/tenants` now refuses (400) a `base_domain` that is not a hostname and an
+  `address` that is not a bare IP literal (surrounding whitespace, a zone id or a
+  name are refused). Existing registry rows are not re-checked. No env key changes.
+- Free text (`display_name`, `initial_admin`) with NUL or a lone surrogate is a 400.
+- The provisioning runner now refuses a job whose admin email ends in a newline
+  (was accepted). No env key involved.
+
+### Decisions needed
+
+- The feature-switch PUT (S4): it stays in the reviewed write inventory as it is,
+  unchanged, pending the user's decision on whether a plan-feature switch belongs
+  with the "record or request" writes.
+
+### Still open
+
+- W03 still detected only by timeout; `guard.spec.ts` still tests a copy (both from
+  the recommendations above, unchanged).
+- `AMC_LIVE_DNS` real-DNS test not run.
+
+## Resolved: decision 1, the tenant name rule (2026-12-30)
+
+The user's decision: a tenant name taken from a request is a tenant only if it fully
+matches `[a-z0-9_]+`. A case variant is lower-cased first, the value must be ASCII, and
+anything else fails closed and is never passed through. `tenants.valid_tenant_name`
+is a verbatim copy of the doors' shared helper. The console's stricter `TENANT_ID`
+for NEW tenants (`POST /v1/tenants`) is unchanged.
+
+| where | change (file: one line) |
+|---|---|
+| every `/v1/tenants/{tenant_id}` handler (get, display-name, features, state, dns-check, verify, dns-override, provision, records) | `api._tenant_key` runs first in each handler, after authentication. It applies `tenants.registry_lookup_id`: a tenant name is lower-cased, a legacy registry id is kept exactly as stored, and anything else is **404** without the registry being asked. The raw path value is never used after that line |
+| usage dashboard `/v1/usage/tenants/{tenant}...` and billing `/v1/accounting/tenants/{tenant}/...` | `UsageService.tenant` applies the same lookup id. Anything else is the existing `unknown_tenant` 404 |
+| legacy rows | `LEGACY_REGISTRY_ID` (`[a-z0-9_]+(-[a-z0-9_]+)+`) keeps rows like `filenginetest-drive` readable, as the console surfaces them on purpose. It is used only to look up an existing row and never creates one |
+| `registry.schema_name_for` | **unchanged**. Its only caller is `request()`, after `validate_tenant_id`, which is stricter. A refusal guard there was tried and reverted: the live registry tests create hyphenated `zztest-*` rows directly, an id shape chosen because the console can never create it |
+
+Tests: `src/tests/test_tenant_name_rule.py`. Every route gives 404 for unusable ids
+with no registry lookup. A case variant resolves, a legacy row stays readable, and an
+unauthenticated caller still gets 401. An AST check confirms every `{tenant_id}`
+handler normalises first. A new fuzz target, `test_fuzz_registry_lookup_id_matches_the_oracle`,
+checks the lookup against an independent oracle. Mutants M32–M37 were added.
+**Mutation run: 40/40 killed.**
+
+Counts after: 567 passed, 15 skipped offline. Live: 581 passed, 1 skipped
+(`AMC_LIVE_DNS`). That run used a throwaway clone of the dev `public.tenants`
+(268 rows, including `filenginetest-drive`) plus a throwaway job database, both
+dropped afterwards. Fuzz at `FUZZ_ITERATIONS=1000` on seeds 7 and 99: 17 passed each.
+The web suite is unchanged and was not re-run.
+
+Deploy notes: `GET /v1/tenants/ACME` (and the usage and billing routes) now resolve
+to `acme`. Before, they were 404. A path id that is neither a tenant name nor a legacy
+registry id (a dot, a space, non-ASCII, a leading or doubled hyphen) is 404 without a
+registry query. No env key changes.

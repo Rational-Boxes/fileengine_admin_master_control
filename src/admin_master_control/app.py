@@ -26,7 +26,8 @@ import logging
 import pathlib
 import threading
 
-from fastapi import FastAPI, HTTPException, status
+from fastapi import FastAPI, HTTPException, Request, status
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
 from . import metrics as _fe_metrics
@@ -56,6 +57,40 @@ from .config import Config, get_config
 from .roles import RoleError
 
 log = logging.getLogger("admin_master_control.app")
+
+
+def _json_safe(value):
+    """A string any JSON response can carry: lone surrogates backslash-escaped."""
+    if isinstance(value, str):
+        return value.encode("utf-8", "backslashreplace").decode("utf-8")
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(v) for v in value]
+    if isinstance(value, (int, float, bool)) or value is None:
+        return value
+    return _json_safe(repr(value)[:200])
+
+
+async def _validation_error(request: Request, exc: RequestValidationError) -> JSONResponse:
+    """FastAPI's 422, without echoing the input.
+
+    The default handler puts each error's `input` (and `ctx`) into the body, so a
+    lone surrogate, NaN or a deeply nested value that FAILED validation turned the
+    422 into a 500 while encoding it. Same envelope (`{"detail": [...]}`) and the
+    same type/loc/msg; the offending value is simply not repeated back."""
+    errors = []
+    for err in exc.errors():
+        out = {"type": _json_safe(err.get("type", "")),
+               "loc": _json_safe(list(err.get("loc", ()))),
+               "msg": _json_safe(err.get("msg", ""))}
+        if err.get("ctx"):
+            out["ctx"] = {_json_safe(str(k)): _json_safe(repr(v)[:200])
+                          for k, v in err["ctx"].items()}
+        errors.append(out)
+    return JSONResponse({"detail": errors}, status_code=422)
+
+
+def install_validation_handler(app: FastAPI) -> None:
+    app.add_exception_handler(RequestValidationError, _validation_error)
 
 
 def default_directory(config: Config) -> DeploymentDirectory:
@@ -110,6 +145,7 @@ def build_app(config: Config,
         log.warning("AMC_SERVE_API_DOCS is on — /docs and /openapi.json are "
                     "UNAUTHENTICATED on the public listener and publish this "
                     "console's whole route inventory")
+    install_validation_handler(app)
     app.state.config = config
     app.state.registry = registry if registry is not None else AdministratorRegistry()
     app.state.directory = directory if directory is not None else default_directory(config)
@@ -218,6 +254,7 @@ def build_local_app(config: Config, usage: UsageService, gate: AccountingGate) -
     arriving here is what makes a caller local (D13). The secret still applies."""
     local = FastAPI(title="admin_master_control accounting (local)", version=__version__,
                     docs_url=None, redoc_url=None, openapi_url=None)
+    install_validation_handler(local)
     if gate.enabled:
         local.include_router(build_accounting_router(config, usage, gate, listener="local"))
     return local
