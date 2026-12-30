@@ -218,3 +218,36 @@ was written).
 - W03 still detected only by timeout; `guard.spec.ts` still tests a copy (both from
   the recommendations above, unchanged).
 - `AMC_LIVE_DNS` real-DNS test not run.
+
+## Resolved: decision 1, the tenant name rule (2026-12-30)
+
+The user's decision: a tenant name taken from a request is a tenant only if it fully
+matches `[a-z0-9_]+`. A case variant is lower-cased first, the value must be ASCII, and
+anything else fails closed and is never passed through. `tenants.valid_tenant_name`
+is a verbatim copy of the doors' shared helper. The console's stricter `TENANT_ID`
+for NEW tenants (`POST /v1/tenants`) is unchanged.
+
+| where | change (file: one line) |
+|---|---|
+| every `/v1/tenants/{tenant_id}` handler (get, display-name, features, state, dns-check, verify, dns-override, provision, records) | `api._tenant_key` runs first in each handler, after authentication. It applies `tenants.registry_lookup_id`: a tenant name is lower-cased, a legacy registry id is kept exactly as stored, and anything else is **404** without the registry being asked. The raw path value is never used after that line |
+| usage dashboard `/v1/usage/tenants/{tenant}...` and billing `/v1/accounting/tenants/{tenant}/...` | `UsageService.tenant` applies the same lookup id. Anything else is the existing `unknown_tenant` 404 |
+| legacy rows | `LEGACY_REGISTRY_ID` (`[a-z0-9_]+(-[a-z0-9_]+)+`) keeps rows like `filenginetest-drive` readable, as the console surfaces them on purpose. It is used only to look up an existing row and never creates one |
+| `registry.schema_name_for` | **unchanged**. Its only caller is `request()`, after `validate_tenant_id`, which is stricter. A refusal guard there was tried and reverted: the live registry tests create hyphenated `zztest-*` rows directly, an id shape chosen because the console can never create it |
+
+Tests: `src/tests/test_tenant_name_rule.py`. Every route gives 404 for unusable ids
+with no registry lookup. A case variant resolves, a legacy row stays readable, and an
+unauthenticated caller still gets 401. An AST check confirms every `{tenant_id}`
+handler normalises first. A new fuzz target, `test_fuzz_registry_lookup_id_matches_the_oracle`,
+checks the lookup against an independent oracle. Mutants M32–M37 were added.
+**Mutation run: 40/40 killed.**
+
+Counts after: 567 passed, 15 skipped offline. Live: 581 passed, 1 skipped
+(`AMC_LIVE_DNS`). That run used a throwaway clone of the dev `public.tenants`
+(268 rows, including `filenginetest-drive`) plus a throwaway job database, both
+dropped afterwards. Fuzz at `FUZZ_ITERATIONS=1000` on seeds 7 and 99: 17 passed each.
+The web suite is unchanged and was not re-run.
+
+Deploy notes: `GET /v1/tenants/ACME` (and the usage and billing routes) now resolve
+to `acme`. Before, they were 404. A path id that is neither a tenant name nor a legacy
+registry id (a dot, a space, non-ASCII, a leading or doubled hyphen) is 404 without a
+registry query. No env key changes.
